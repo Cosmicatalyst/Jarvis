@@ -1,14 +1,14 @@
 @echo off
-title J.A.R.V.I.S. Windows Setup
+title J.A.R.V.I.S. 2.0 Windows Setup
+color 0B
 echo ========================================================
-echo   Setting up J.A.R.V.I.S. for Windows 10/11...
+echo   Setting up J.A.R.V.I.S. 2.0 for Windows 10/11...
 echo ========================================================
 
 python --version >nul 2>&1
 if %errorlevel% neq 0 (
     echo [ERROR] Python is not installed or not in PATH!
-    echo Please install Python 3.11+ from https://www.python.org/downloads/
-    echo (Make sure to check "Add python.exe to PATH" during installation)
+    echo Tip: Double-click Install-JARVIS-Windows.bat instead — it installs Python automatically!
     pause
     exit /b 1
 )
@@ -18,38 +18,9 @@ if not exist venv (
     python -m venv venv
 )
 
-echo [2/3] Installing Python packages...
-call venv\Scripts\pip.exe install --upgrade pip
-call venv\Scripts\pip.exe install -r requirements-windows.txt
+echo [2/3] Installing Python packages (timeout-proof mode)...
+call venv\Scripts\pip.exe install --upgrade pip --default-timeout=120 --retries 5
+call venv\Scripts\pip.exe install -r requirements-windows.txt --default-timeout=120 --retries 5
 
-if not exist .env (
-    echo [3/3] Creating .env configuration file...
-    if exist .env.example (
-        copy .env.example .env >nul
-    ) else if exist env.example.txt (
-        copy env.example.txt .env >nul
-    ) else (
-        (
-            echo TNSA_API_KEY="put_your_tnsa_api_key_here"
-            echo TNSA_MODEL="NGen-4.5-Vayu"
-            echo GEMINI_API_KEY=""
-            echo GROQ_API_KEY=""
-            echo GMAIL_USER="your_email@gmail.com"
-            echo GMAIL_APP_PASS="xxxx xxxx xxxx xxxx"
-            echo JARVIS_VOICE="en-GB-RyanNeural"
-            echo JARVIS_VOICE_RATE="+6%%"
-            echo JARVIS_VOICE_PITCH="-2Hz"
-            echo JARVIS_VOICE_ENABLED="1"
-        ) > .env
-    )
-    echo.
-    echo Created .env! Opening .env in Notepad so you can paste your API key...
-    notepad .env
-)
-
-echo.
-echo ========================================================
-echo   Setup Complete! Double-click run_windows.bat to start!
-echo   Shortcut: Press Alt + A anywhere to summon Jarvis!
-echo ========================================================
-pause
+echo [3/3] Opening J.A.R.V.I.S. Setup Wizard...
+venv\Scripts\python.exe installer_gui.py

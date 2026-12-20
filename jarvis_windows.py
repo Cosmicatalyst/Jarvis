@@ -372,15 +372,16 @@ def _get_provider_candidates(tools_list=None):
             kw["tools"] = tools_list
         candidates.append((ollama_client, kw))
     if groq_client:
-        kw = {"model": "llama-3.3-70b-versatile"}
-        if tools_list:
-            kw["tools"] = tools_list
-        candidates.append((groq_client, kw))
+        for gq in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+            kw = {"model": gq}
+            if tools_list:
+                candidates.append((groq_client, dict(kw, tools=tools_list)))
+            candidates.append((groq_client, kw))
     if gemini_client:
-        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        for gmodel in ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"):
             kw = {"model": gmodel}
             if tools_list:
-                kw["tools"] = tools_list
+                candidates.append((gemini_client, dict(kw, tools=tools_list)))
             candidates.append((gemini_client, kw))
     if API_KEY and API_KEY != "put_your_tnsa_api_key_here" and tnsa_client:
         kw = {"model": MODEL_NAME}
@@ -1407,6 +1408,8 @@ class JarvisWindowsApp:
 
     def stream_llm(self, messages: list[dict], tools_list=None, update_hud: bool = True) -> tuple[str, list[dict]]:
         last_err = None
+        saw_quota = False
+        saw_auth = False
         for client_obj, kw in _get_provider_candidates(tools_list):
             try:
                 stream = client_obj.chat.completions.create(messages=messages, stream=True, **kw)
@@ -1442,9 +1445,30 @@ class JarvisWindowsApp:
                 if acc.strip() or tcs:
                     return clean_jarvis_text(acc), tcs
             except Exception as e:
+                err_s = str(e).lower()
+                if "429" in err_s or "quota" in err_s or "rate" in err_s:
+                    saw_quota = True
+                elif "401" in err_s or "403" in err_s or "api key" in err_s or "invalid" in err_s:
+                    saw_auth = True
                 last_err = e
+                # Non-streaming single fallback in case a Windows antivirus/proxy blocks SSE streaming
+                try:
+                    res = client_obj.chat.completions.create(messages=messages, stream=False, **kw)
+                    msg = res.choices[0].message
+                    tcs = []
+                    if getattr(msg, "tool_calls", None):
+                        for tc in msg.tool_calls:
+                            tcs.append({"name": tc.function.name, "arguments": tc.function.arguments or "{}"})
+                    if (msg.content or "").strip() or tcs:
+                        return clean_jarvis_text(msg.content), tcs
+                except Exception:
+                    pass
                 continue
-        raise RuntimeError(last_err or "All AI providers timed out")
+        if saw_quota:
+            raise RuntimeError("Daily API quota reached! Click ⚙ on the HUD to add a free Groq key (14,400/day).")
+        if saw_auth:
+            raise RuntimeError("API key rejected! Click ⚙ on the HUD to check your Gemini or Groq API key.")
+        raise RuntimeError(last_err or "All AI providers timed out. Check your internet connection or click ⚙ to test your key.")
 
     # =========================================================================
     # ACTUALLY USEFUL WINDOWS 10/11 PC CONTROLS (OPEN/CLOSE APPS, TIMERS, ETC.)

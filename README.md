@@ -20,18 +20,27 @@ A fast, actually-useful Tony Stark desktop AI assistant with **Voxa / Wispr Flow
   - **PC Diagnostics & Shortcuts:** *"system stats"* (CPU/RAM/Battery), *"lock pc"*, *"minimize all"*, *"take screenshot"*, *"fix clipboard"*, Screen Vision, Web Search, and Gmail!
 - **Built-in `⚙` Settings Window (Windows 10/11):** Paste your free **Groq** (`console.groq.com/keys`), **Gemini**, or **TNSA** API key and switch Jarvis voices right from the HUD — zero `.env` Notepad editing!
 
-## 🪟 Windows 10 / 11 Setup
-1. Double-click **`setup_windows.bat`** (installs Python packages including `sounddevice` & `numpy`).
-2. Double-click **`run_windows.bat`** to launch Jarvis in the background.
-3. Click **`⚙`** on the HUD to paste your free **Groq** or **Gemini** API key!
+## 🪟 Windows 10 / 11 One-Click Custom Installer (Recommended!)
+No Git, no manual ZIP, no Notepad editing! Automatically installs Python 3.12 if missing, sets up `venv` (timeout-proof!), creates Desktop & Startup shortcuts, and opens a sleek GUI Setup Wizard with a live **Test API Connection** button.
+
+**Option 1 — Copy-paste 1 line into PowerShell (fastest):**
+```powershell
+irm https://raw.githubusercontent.com/Cosmicatalyst/Jarvis/main/install_windows.ps1 | iex
+```
+
+**Option 2 — Single Double-Click File:**
+Download **`Install-JARVIS-Windows.bat`** from the [Latest Release](https://github.com/Cosmicatalyst/Jarvis/releases/latest) and double-click it!
+
+> **Tip:** To avoid free Gemini daily quota timeouts, paste a free **Groq API key** ([console.groq.com/keys](https://console.groq.com/keys) — 14,400 requests/day, no credit card!) right inside the Setup Wizard!
 
 ### Windows Hotkeys
 | Hotkey | Action |
 |---|---|
-| `Alt + A` | Toggle Floating Input Bar (with Talk & Voxa buttons) |
+| `Alt + A` | Toggle Glowing Orb Input Bar (with Mic & Voxa buttons) |
 | `Alt + S` | Voice Talk to Jarvis (auto-stops on silence) |
 | `Alt + V` | **Voxa Dictation** (clean & paste straight at cursor) |
 | `Alt + Shift + V` | **Voxa Command Mode** (voice-edit highlighted text) |
+| `Clap-Clap!` | **Double-Clap to Wake** hands-free! (toggle via `CLAP` pill) |
 
 ## 🐧 Arch Linux Usage
 - `./rofi_jarvis.sh` — Open Rofi prompt
