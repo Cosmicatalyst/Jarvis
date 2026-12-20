@@ -103,6 +103,35 @@ JARVIS_VOICE = os.getenv("JARVIS_VOICE", "en-GB-RyanNeural").strip()
 JARVIS_VOICE_RATE = os.getenv("JARVIS_VOICE_RATE", "+6%").strip()
 JARVIS_VOICE_PITCH = os.getenv("JARVIS_VOICE_PITCH", "-2Hz").strip()
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
+JARVIS_WAKE_PHRASE = os.getenv("JARVIS_WAKE_PHRASE", "daddy's home").strip()
+JARVIS_WAKE_REPLY = os.getenv(
+    "JARVIS_WAKE_REPLY",
+    "Welcome home, sir. All systems online and awaiting your command.",
+).strip()
+JARVIS_WAKE_PHRASE_ENABLED = os.getenv("JARVIS_WAKE_PHRASE_ENABLED", "1").strip() == "1"
+JARVIS_WAKE_FULLSCREEN = os.getenv("JARVIS_WAKE_FULLSCREEN", "1").strip() == "1"
+
+
+def _wake_phrase_matches(spoken: str, target: str) -> bool:
+    def norm(t: str) -> str:
+        s = t.lower().replace("’", "'")
+        s = re.sub(r"'s\b", "s", s)
+        s = re.sub(r"[^a-z0-9\s]", " ", s)
+        return re.sub(r"\s+", " ", s).strip()
+
+    sp, tg = norm(spoken), norm(target)
+    if not sp or not tg:
+        return False
+    if tg in sp or tg.replace(" is ", "s ") in sp.replace(" is ", "s "):
+        return True
+    if difflib.SequenceMatcher(None, sp, tg).ratio() >= 0.72:
+        return True
+    sp_w, tg_w = sp.split(), tg.split()
+    if len(sp_w) >= len(tg_w) and tg_w:
+        for i in range(len(sp_w) - len(tg_w) + 1):
+            if difflib.SequenceMatcher(None, " ".join(sp_w[i : i + len(tg_w)]), tg).ratio() >= 0.76:
+                return True
+    return False
 
 VOICE_PRESETS = {
     "ryan": ("en-GB-RyanNeural", "OG Iron Man Jarvis - Crisp British (Male)"),
@@ -1568,8 +1597,43 @@ class JarvisWindowsApp:
         msg = "Double-clap wake enabled, sir. Clap twice anytime to summon me." if self.clap_wake_enabled else "Double-clap wake paused, sir."
         self.show_hud(msg, status="CLAP WAKE", duration_ms=5000)
 
+    def _trigger_wake_phrase(self):
+        """Movie-style wake-up call: blooms Mark VII Fullscreen HUD (if enabled) + speaks custom greeting!"""
+        if JARVIS_WAKE_FULLSCREEN and not self.fs_mode:
+            self.enter_fullscreen_hud()
+        threading.Thread(
+            target=lambda: self.finish_reply(JARVIS_WAKE_REPLY, force_speak=True, from_voice=False),
+            daemon=True,
+        ).start()
+
+    def _check_win_wake_phrase(self, chunks: list, cooldown_box: dict):
+        try:
+            wav_bytes = wav_bytes_from_pcm(chunks, 16000)
+            transcript = ""
+            if groq_client:
+                try:
+                    f = io.BytesIO(wav_bytes)
+                    f.name = "wake.wav"
+                    res = groq_client.audio.transcriptions.create(model="whisper-large-v3-turbo", file=f, response_format="text")
+                    transcript = res.strip() if isinstance(res, str) else getattr(res, "text", "").strip()
+                except Exception:
+                    transcript = ""
+            if not transcript:
+                import speech_recognition as sr
+                rec = sr.Recognizer()
+                with sr.AudioFile(io.BytesIO(wav_bytes)) as src:
+                    audio = rec.record(src)
+                transcript = rec.recognize_google(audio).strip()
+            if transcript and _wake_phrase_matches(transcript, JARVIS_WAKE_PHRASE):
+                cooldown_box["until"] = time.monotonic() + 7.5
+                self.root.after(0, self._trigger_wake_phrase)
+        except Exception:
+            pass
+        finally:
+            cooldown_box["busy"] = False
+
     def _clap_wake_loop(self):
-        """Low-CPU background double-clap wake detector for Windows 10/11 (auto-pauses while recording/speaking)."""
+        """Low-CPU unified background Double-Clap + Custom Wake Phrase ('Daddy's home') detector for Windows 10/11."""
         sample_rate = 16000
         block = 320  # 20ms
         noise_floor = 0.008
@@ -1577,20 +1641,27 @@ class JarvisWindowsApp:
         spike_start = 0.0
         spike_peak = 0.0
         last_clap_t = 0.0
-        cooldown_until = 0.0
+        cooldown_box = {"until": 0.0, "busy": False}
+
+        pre_ring: list = []
+        speech_chunks: list = []
+        in_speech = False
+        speech_silence = 0
 
         while True:
-            if not self.clap_wake_enabled or self.mic_muted or self.is_recording:
+            if (not self.clap_wake_enabled and not JARVIS_WAKE_PHRASE_ENABLED) or self.mic_muted or self.is_recording:
                 time.sleep(0.35)
                 continue
             try:
                 with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block, device=self.mic_device) as stream:
-                    while self.clap_wake_enabled and not self.mic_muted and not self.is_recording:
+                    while (self.clap_wake_enabled or JARVIS_WAKE_PHRASE_ENABLED) and not self.mic_muted and not self.is_recording:
                         data, _ = stream.read(block)
                         now = time.monotonic()
                         speaking_now = HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy()
-                        if speaking_now or now < cooldown_until:
+                        if speaking_now or now < cooldown_box["until"]:
                             in_spike = False
+                            in_speech = False
+                            speech_chunks.clear()
                             continue
                         mono = data[:, 0]
                         rms = float(np.sqrt(np.mean(mono * mono)))
@@ -1598,30 +1669,68 @@ class JarvisWindowsApp:
                         snap = float(np.sqrt(np.mean(diff * diff))) / (rms + 1e-6)
                         trig = max(0.065, noise_floor * 4.5)
 
-                        if not in_spike:
-                            if rms > trig and snap > 0.32:
-                                in_spike = True
-                                spike_start = now
-                                spike_peak = rms
+                        # 1. Double-Clap Wake
+                        if self.clap_wake_enabled:
+                            if not in_spike:
+                                if rms > trig and snap > 0.32:
+                                    in_spike = True
+                                    spike_start = now
+                                    spike_peak = rms
+                                else:
+                                    noise_floor = noise_floor * 0.96 + min(rms, 0.05) * 0.04
                             else:
-                                noise_floor = noise_floor * 0.96 + min(rms, 0.05) * 0.04
+                                if rms > spike_peak:
+                                    spike_peak = rms
+                                dur = now - spike_start
+                                if rms < max(noise_floor * 2.2, spike_peak * 0.42):
+                                    in_spike = False
+                                    if 0.015 <= dur <= 0.19:
+                                        dt = now - last_clap_t
+                                        if 0.14 <= dt <= 0.85:
+                                            last_clap_t = 0.0
+                                            cooldown_box["until"] = now + 4.5
+                                            in_speech = False
+                                            speech_chunks.clear()
+                                            self.root.after(0, lambda: self.toggle_voice_capture("ASK"))
+                                            break
+                                        else:
+                                            last_clap_t = now
+                                elif dur > 0.22:
+                                    in_spike = False
                         else:
-                            if rms > spike_peak:
-                                spike_peak = rms
-                            dur = now - spike_start
-                            if rms < max(noise_floor * 2.2, spike_peak * 0.42):
-                                in_spike = False
-                                if 0.015 <= dur <= 0.19:
-                                    dt = now - last_clap_t
-                                    if 0.14 <= dt <= 0.85:
-                                        last_clap_t = 0.0
-                                        cooldown_until = now + 4.5
-                                        self.root.after(0, lambda: self.toggle_voice_capture("ASK"))
-                                        break
-                                    else:
-                                        last_clap_t = now
-                            elif dur > 0.22:
-                                in_spike = False
+                            noise_floor = noise_floor * 0.96 + min(rms, 0.05) * 0.04
+
+                        # 2. Custom Movie Wake-Up Call Phrase ("Daddy's home")
+                        if JARVIS_WAKE_PHRASE_ENABLED and JARVIS_WAKE_PHRASE and not cooldown_box["busy"]:
+                            speech_trig = max(0.018, noise_floor * 2.6)
+                            if not in_speech:
+                                pre_ring.append(data.copy())
+                                if len(pre_ring) > 8:
+                                    pre_ring.pop(0)
+                                if rms > speech_trig:
+                                    in_speech = True
+                                    speech_silence = 0
+                                    speech_chunks = list(pre_ring)
+                                    speech_chunks.append(data.copy())
+                            else:
+                                speech_chunks.append(data.copy())
+                                if rms < max(0.012, noise_floor * 1.7):
+                                    speech_silence += 1
+                                else:
+                                    speech_silence = 0
+                                if speech_silence >= 26 or len(speech_chunks) >= 160:
+                                    active_f = len(speech_chunks) - speech_silence
+                                    captured = list(speech_chunks)
+                                    in_speech = False
+                                    speech_chunks.clear()
+                                    speech_silence = 0
+                                    if 18 <= active_f <= 160:
+                                        cooldown_box["busy"] = True
+                                        threading.Thread(
+                                            target=self._check_win_wake_phrase,
+                                            args=(captured, cooldown_box),
+                                            daemon=True,
+                                        ).start()
             except Exception:
                 time.sleep(1.5)
 
@@ -1656,10 +1765,10 @@ class JarvisWindowsApp:
     # =========================================================================
     def open_settings_dialog(self):
         win = tk.Toplevel(self.root)
-        win.title("J.A.R.V.I.S. 2.0 Settings")
+        win.title("J.A.R.V.I.S. 2.0 — Voice & System Setup")
         win.configure(bg="#0d1117")
         win.attributes("-topmost", True)
-        win.geometry("490x420")
+        win.geometry("510x620")
 
         lbl_s = {"bg": "#0d1117", "fg": "#94a3b8", "font": ("Segoe UI", 9, "bold")}
         ent_s = {"bg": "#161b22", "fg": "#f8fafc", "insertbackground": "#00d2ff", "relief": "flat", "font": ("Consolas", 9), "width": 46}
@@ -1690,30 +1799,50 @@ class JarvisWindowsApp:
         voice_var = tk.StringVar(value=cur_preset)
         ttk.Combobox(vf, textvariable=voice_var, values=list(VOICE_PRESETS.keys()), state="readonly").pack(fill="x", pady=(2, 0))
 
+        # Custom Movie Wake-Up Call Phrase Setup (e.g. "Daddy's home")
+        tk.Label(win, text="🎬 CUSTOM WAKE-UP CALL PHRASE", bg="#0d1117", fg="#38bdf8", font=("Consolas", 9, "bold")).pack(anchor="w", padx=18, pady=(10, 2))
+        e_wake_phrase = add_field('Wake Phrase (say this out loud, e.g. "Daddy\'s home"):', JARVIS_WAKE_PHRASE, secret=False)
+        e_wake_reply = add_field("Jarvis Wake Greeting Reply:", JARVIS_WAKE_REPLY, secret=False)
+        wf = tk.Frame(win, bg="#0d1117")
+        wf.pack(fill="x", padx=18, pady=(4, 2))
+        wake_en_var = tk.BooleanVar(value=JARVIS_WAKE_PHRASE_ENABLED)
+        wake_fs_var = tk.BooleanVar(value=JARVIS_WAKE_FULLSCREEN)
+        chk_s = {"bg": "#0d1117", "fg": "#cbd5e1", "selectcolor": "#161b22", "activebackground": "#0d1117", "activeforeground": "#38bdf8", "font": ("Segoe UI", 9)}
+        tk.Checkbutton(wf, text="Enable Wake-Up Call Phrase Listener", variable=wake_en_var, **chk_s).pack(anchor="w")
+        tk.Checkbutton(wf, text="Launch Iron Man Mark VII Fullscreen HUD on Wake", variable=wake_fs_var, **chk_s).pack(anchor="w")
+
         # Hotkeys reference card
         hk = (
-            "Hotkeys:  Alt+A = Input Bar  |  Alt+S = Voice Talk to Jarvis\n"
-            "          Alt+V = Voxa Dictation  |  Alt+Shift+V = Voxa Edit Selected Text\n"
-            "Drag the HUD header anywhere to move it!"
+            "Hotkeys:  Alt+A = Orb Input  |  Alt+F = Mark VII Fullscreen  |  Alt+M = Mic Mute\n"
+            "          Alt+S = Voice Talk  |  Alt+V = Voxa Dictation  |  Alt+Shift+V = Voxa Edit"
         )
-        tk.Label(win, text=hk, bg="#141b26", fg="#38bdf8", font=("Consolas", 8), justify="left", padx=10, pady=8).pack(fill="x", padx=18, pady=10)
+        tk.Label(win, text=hk, bg="#141b26", fg="#38bdf8", font=("Consolas", 8), justify="left", padx=10, pady=7).pack(fill="x", padx=18, pady=8)
 
         def save_all():
             global GROQ_API_KEY, GEMINI_API_KEY, API_KEY, JARVIS_VOICE
+            global JARVIS_WAKE_PHRASE, JARVIS_WAKE_REPLY, JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN
             GROQ_API_KEY = e_groq.get().strip()
             GEMINI_API_KEY = e_gemini.get().strip()
             API_KEY = e_tnsa.get().strip()
             pk = voice_var.get()
             if pk in VOICE_PRESETS:
                 JARVIS_VOICE = VOICE_PRESETS[pk][0]
+            JARVIS_WAKE_PHRASE = e_wake_phrase.get().strip() or "daddy's home"
+            JARVIS_WAKE_REPLY = e_wake_reply.get().strip() or "Welcome home, sir. All systems online."
+            JARVIS_WAKE_PHRASE_ENABLED = bool(wake_en_var.get())
+            JARVIS_WAKE_FULLSCREEN = bool(wake_fs_var.get())
             ENV_FILE.touch(exist_ok=True)
             set_key(str(ENV_FILE), "GROQ_API_KEY", GROQ_API_KEY)
             set_key(str(ENV_FILE), "GEMINI_API_KEY", GEMINI_API_KEY)
             set_key(str(ENV_FILE), "TNSA_API_KEY", API_KEY)
             set_key(str(ENV_FILE), "JARVIS_VOICE", JARVIS_VOICE)
+            set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE", JARVIS_WAKE_PHRASE)
+            set_key(str(ENV_FILE), "JARVIS_WAKE_REPLY", JARVIS_WAKE_REPLY)
+            set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE_ENABLED", "1" if JARVIS_WAKE_PHRASE_ENABLED else "0")
+            set_key(str(ENV_FILE), "JARVIS_WAKE_FULLSCREEN", "1" if JARVIS_WAKE_FULLSCREEN else "0")
             rebuild_api_clients()
             win.destroy()
-            self.show_hud("Settings saved and AI engines recalibrated, sir.", status="SAVED", duration_ms=6000)
+            self.show_hud(f"Settings saved, sir. Wake phrase set to '{JARVIS_WAKE_PHRASE}'.", status="SAVED", duration_ms=6000)
 
         tk.Button(
             win, text="SAVE & APPLY", command=save_all,

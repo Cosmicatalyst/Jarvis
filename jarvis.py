@@ -57,6 +57,13 @@ JARVIS_VOICE_RATE = os.getenv("JARVIS_VOICE_RATE", "+6%").strip()
 JARVIS_VOICE_PITCH = os.getenv("JARVIS_VOICE_PITCH", "-2Hz").strip()
 JARVIS_HUD_FILTER = os.getenv("JARVIS_HUD_FILTER", "1").strip() == "1"
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
+JARVIS_WAKE_PHRASE = os.getenv("JARVIS_WAKE_PHRASE", "daddy's home").strip()
+JARVIS_WAKE_REPLY = os.getenv(
+    "JARVIS_WAKE_REPLY",
+    "Welcome home, sir. All systems online and awaiting your command.",
+).strip()
+JARVIS_WAKE_PHRASE_ENABLED = os.getenv("JARVIS_WAKE_PHRASE_ENABLED", "1").strip() == "1"
+JARVIS_WAKE_FULLSCREEN = os.getenv("JARVIS_WAKE_FULLSCREEN", "1").strip() == "1"
 
 SUBTITLE_FILE = Path.home() / ".cache" / "43pr" / "jarvis-subtitle.json"
 HISTORY_FILE = Path.home() / ".cache" / "43pr" / "jarvis-history.json"
@@ -759,13 +766,73 @@ def switch_voice_preset(preset_key: str) -> str:
     return f"Voice calibration complete, sir. Now using {label}."
 
 
+def _prompt_text_box(title: str, initial: str = "", placeholder: str = "") -> str | None:
+    """Prompts for text cleanly on both KDE Plasma (kdialog/rofi) and Hyprland (rofi)."""
+    if is_kde_plasma() and shutil.which("kdialog"):
+        res = subprocess.run(
+            ["kdialog", "--title", "J.A.R.V.I.S. Voice Setup", "--inputbox", title, initial],
+            text=True,
+            capture_output=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 else None
+    if shutil.which("rofi"):
+        res = subprocess.run(
+            [
+                "rofi",
+                "-dmenu",
+                "-p",
+                title,
+                "-filter",
+                initial,
+                "-theme-str",
+                f'window {{width: 580px; height: 74px;}} listview {{enabled: false;}} entry {{placeholder: "{placeholder}";}}',
+            ],
+            input="",
+            text=True,
+            capture_output=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 else None
+    return None
+
+
+def set_custom_wake_phrase(phrase: str, reply: str | None = None) -> str:
+    global JARVIS_WAKE_PHRASE, JARVIS_WAKE_REPLY, JARVIS_WAKE_PHRASE_ENABLED
+    clean_p = phrase.strip().strip('"').strip("'")
+    if not clean_p:
+        return "Wake phrase cannot be empty, sir."
+    JARVIS_WAKE_PHRASE = clean_p
+    JARVIS_WAKE_PHRASE_ENABLED = True
+    set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE", JARVIS_WAKE_PHRASE)
+    set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE_ENABLED", "1")
+    if reply and reply.strip():
+        JARVIS_WAKE_REPLY = reply.strip().strip('"').strip("'")
+        set_key(str(ENV_FILE), "JARVIS_WAKE_REPLY", JARVIS_WAKE_REPLY)
+    return f"Wake-up call calibrated, sir. Say '{JARVIS_WAKE_PHRASE}' anytime to summon me."
+
+
+def handle_wake_phrase_triggered() -> None:
+    """Runs when the user speaks their custom wake-up call (e.g. 'Daddy's home')."""
+    if JARVIS_WAKE_FULLSCREEN:
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "openFullscreen")
+    notify_and_speak(JARVIS_WAKE_REPLY, force_speak=True)
+
+
 def open_voice_menu() -> None:
+    global JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN
+    wake_state = "ON" if JARVIS_WAKE_PHRASE_ENABLED else "OFF"
+    fs_state = "Mark VII Fullscreen" if JARVIS_WAKE_FULLSCREEN else "Glowing Orb"
     mode_label = (
         "🔇 Switch to Text-Only Mode (Mute Voice)"
         if JARVIS_VOICE_ENABLED
         else "🎙️ Switch to Voice + HUD Mode (Enable Voice)"
     )
-    options = [f"mode  ·  {mode_label}"]
+    options = [
+        f'wake      ·  🎬 Wake Call Phrase: "{JARVIS_WAKE_PHRASE}" [{wake_state}] (Click to Toggle)',
+        f'setwake   ·  ✏️ Change Custom Wake Phrase & Greeting (e.g. "Daddy\'s home")',
+        f"wakehud   ·  🦾 Wake Call Effect: {fs_state} (Click to Switch)",
+        f"mode      ·  {mode_label}",
+    ]
     for key, (voice_id, label) in VOICE_PRESETS.items():
         marker = "★ " if voice_id == JARVIS_VOICE else "  "
         options.append(f"{marker}{key}  ·  {label}")
@@ -776,9 +843,9 @@ def open_voice_menu() -> None:
             "-dmenu",
             "-i",
             "-p",
-            "🎙️ Jarvis Audio",
+            "🎙️ Jarvis Voice Setup",
             "-theme-str",
-            "window {width: 580px; height: 360px;}",
+            "window {width: 660px; height: 440px;}",
         ],
         input=menu_input,
         text=True,
@@ -788,7 +855,39 @@ def open_voice_menu() -> None:
     if not choice:
         return
     key = choice.replace("★", "").strip().split()[0].strip()
-    if key == "mode":
+    if key == "wake":
+        JARVIS_WAKE_PHRASE_ENABLED = not JARVIS_WAKE_PHRASE_ENABLED
+        set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE_ENABLED", "1" if JARVIS_WAKE_PHRASE_ENABLED else "0")
+        msg = (
+            f"Wake-up call enabled, sir. Say '{JARVIS_WAKE_PHRASE}' anytime."
+            if JARVIS_WAKE_PHRASE_ENABLED
+            else "Custom wake-up call paused, sir."
+        )
+        notify_and_speak(msg, force_speak=True)
+    elif key == "setwake":
+        new_phrase = _prompt_text_box(
+            "Wake Phrase (e.g. Daddy's home)",
+            initial=JARVIS_WAKE_PHRASE,
+            placeholder="e.g. Daddy's home",
+        )
+        if new_phrase:
+            new_reply = _prompt_text_box(
+                "Jarvis Reply (leave as-is or customize)",
+                initial=JARVIS_WAKE_REPLY,
+                placeholder="Welcome home, sir.",
+            )
+            msg = set_custom_wake_phrase(new_phrase, new_reply)
+            notify_and_speak(msg, force_speak=True)
+    elif key == "wakehud":
+        JARVIS_WAKE_FULLSCREEN = not JARVIS_WAKE_FULLSCREEN
+        set_key(str(ENV_FILE), "JARVIS_WAKE_FULLSCREEN", "1" if JARVIS_WAKE_FULLSCREEN else "0")
+        msg = (
+            "Wake-up call will now launch the Mark Seven fullscreen interface, sir."
+            if JARVIS_WAKE_FULLSCREEN
+            else "Wake-up call will now open the compact glowing orb, sir."
+        )
+        notify_and_speak(msg, force_speak=True)
+    elif key == "mode":
         msg = toggle_voice_mode()
         notify_and_speak(msg)
     else:
@@ -1424,6 +1523,10 @@ def try_instant_local_shortcut(prompt: str) -> str | None:
     if q in {"fullscreen", "fullscreen hud", "iron man mode", "mark 7", "mark vii", "expand hud", "collapse hud"}:
         call_quickshell_ipc("jarvis", "toggleFullscreen")
         return "Toggling Mark Seven holographic interface, sir."
+    m_wake = re.match(r"^(?:set|change)\s+wake\s+(?:phrase|word|call)\s+(?:to\s+)?(.+)$", q)
+    if m_wake:
+        raw_phrase = prompt[prompt.lower().find(m_wake.group(1)):].strip()
+        return set_custom_wake_phrase(raw_phrase)
     if q in {"what do you remember", "my memories", "show memory", "list memories"}:
         mems = load_memories()
         if not mems:
@@ -1569,6 +1672,9 @@ def ask_jarvis(prompt: str) -> None:
         return
     if low == "--telemetry":
         write_telemetry_snapshot()
+        return
+    if low == "--wake-triggered":
+        handle_wake_phrase_triggered()
         return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)

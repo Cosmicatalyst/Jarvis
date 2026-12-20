@@ -212,6 +212,14 @@ Scope {
         function toggleFullscreen(): void {
             root.toggleFullscreenHud()
         }
+        function openFullscreen(): void {
+            if (!root.fullscreenMode) {
+                root.toggleFullscreenHud()
+            } else {
+                root.refreshTelemetry()
+                histFile.reload()
+            }
+        }
         function show(text: string): void {
             root.thinking = false
             root.listening = false
