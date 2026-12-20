@@ -14,6 +14,7 @@ Features:
 import asyncio
 import base64
 import ctypes
+import difflib
 import email
 import imaplib
 import io
@@ -187,7 +188,7 @@ backup_client = OpenAI(base_url="https://text.pollinations.ai/openai", api_key="
 
 
 def _normalize_api_keys():
-    """Auto-fixes accidentally swapped keys (AIza... -> Gemini, gsk_... -> Groq) & strips stray whitespace/quotes."""
+    """Auto-fixes accidentally swapped keys (AIza.../AQ.... -> Gemini, gsk_... -> Groq) & strips stray whitespace/quotes."""
     global API_KEY, GEMINI_API_KEY, GROQ_API_KEY
     raw_keys = [
         k.strip().strip('"').strip("'")
@@ -198,7 +199,7 @@ def _normalize_api_keys():
     if tnsa == "put_your_tnsa_api_key_here":
         tnsa = ""
     for k in raw_keys:
-        if k.startswith("AIza") and not gem.startswith("AIza"):
+        if k.startswith(("AIza", "AQ.")) and not gem.startswith(("AIza", "AQ.")):
             gem = k
             if tnsa == k:
                 tnsa = ""
@@ -279,7 +280,7 @@ def _call_gemini_native(messages: list[dict]) -> str | None:
     if sys_parts:
         body["system_instruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
     payload = json.dumps(body).encode("utf-8")
-    for gmodel in ("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"):
+    for gmodel in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
             req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
@@ -450,7 +451,7 @@ def _get_provider_candidates(tools_list=None):
                 candidates.append((groq_client, dict(kw, tools=tools_list)))
             candidates.append((groq_client, kw))
     if gemini_client:
-        for gmodel in ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"):
+        for gmodel in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
             kw = {"model": gmodel}
             if tools_list:
                 candidates.append((gemini_client, dict(kw, tools=tools_list)))
@@ -631,7 +632,7 @@ def transcribe_wav(wav_bytes: bytes) -> str:
                 ]
             }]
         }).encode("utf-8")
-        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        for gmodel in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite"):
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
                 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
@@ -670,12 +671,18 @@ class JarvisWindowsApp:
         self.pinned = False
         self.convo_mode = bool(self.prefs.get("convo_mode", False))
         self.clap_wake_enabled = bool(self.prefs.get("clap_wake", True))
+        self.mic_muted = bool(self.prefs.get("mic_muted", False))
         self.mic_device = self.prefs.get("mic_device", None)
 
         self.hide_job = None
         self.fade_job = None
         self.hud_alpha = 0.0
         self.hud_visible = False
+        self.fs_mode = False
+        self._fs_start_time = time.time()
+        self._fs_stats_ts = 0.0
+        self._fs_stats = {"cpu": 0.0, "ram_pct": 0.0, "ram_used": 0.0, "ram_tot": 0.0, "disk_pct": 0.0, "bat": "AC POWER", "net_up": 0.0, "net_dn": 0.0, "procs": 0}
+        self._fs_last_net = None
 
         # Live Sound-Wave Visualizer State
         self.wave_mode = "IDLE"  # IDLE, LISTENING, THINKING, SPEAKING
@@ -695,6 +702,7 @@ class JarvisWindowsApp:
         self._inp_drag_oy = 0
 
         self._build_hud_window()
+        self._build_fullscreen_window()
         self._build_input_window()
         self._start_wave_loop()
         if HAS_AUDIO:
@@ -706,10 +714,12 @@ class JarvisWindowsApp:
                 keyboard.add_hotkey("alt+s", lambda: self.root.after(0, lambda: self.toggle_voice_capture("ASK")))
                 keyboard.add_hotkey("alt+v", lambda: self.root.after(0, lambda: self.toggle_voice_capture("DICTATE")))
                 keyboard.add_hotkey("alt+shift+v", lambda: self.root.after(0, lambda: self.toggle_voice_capture("COMMAND")))
+                keyboard.add_hotkey("alt+f", lambda: self.root.after(0, self.toggle_fullscreen_hud))
+                keyboard.add_hotkey("alt+m", lambda: self.root.after(0, self.toggle_mic_mute))
             except Exception:
                 pass
 
-        self.root.after(220, lambda: self.show_hud(self.last_text, status="READY · ALT+A / S / V"))
+        self.root.after(220, lambda: self.show_hud(self.last_text, status="READY · ALT+A / S / V / F / M"))
 
     # =========================================================================
     # UI BUILDERS: Sleek Rounded Iron Man Pill HUD + Arc Reactor + Hover Controls
@@ -762,6 +772,16 @@ class JarvisWindowsApp:
         tk.Button(self.ctrl_bar, text="↻", command=self.replay_audio, **btn_style).pack(side="left", padx=1)
         self.mode_btn = tk.Button(self.ctrl_bar, text="VOL" if JARVIS_VOICE_ENABLED else "MUTE", command=self.toggle_voice, **btn_style)
         self.mode_btn.pack(side="left", padx=1)
+        self.mic_mute_btn = tk.Button(
+            self.ctrl_bar,
+            text="MIC OFF" if self.mic_muted else "MIC ON",
+            fg="#fb7185" if self.mic_muted else "#34d399",
+            bg="#2b1219" if self.mic_muted else "#121a28",
+            activebackground="#1e293b", activeforeground="#ffffff",
+            bd=0, font=("Consolas", 8, "bold"), padx=5, pady=1, cursor="hand2",
+            command=self.toggle_mic_mute,
+        )
+        self.mic_mute_btn.pack(side="left", padx=1)
         self.convo_btn = tk.Button(self.ctrl_bar, text="CONVO" if self.convo_mode else "convo", command=self.toggle_convo_mode, **btn_style)
         self.convo_btn.pack(side="left", padx=1)
         self.clap_btn = tk.Button(self.ctrl_bar, text="CLAP" if self.clap_wake_enabled else "clap", command=self.toggle_clap_wake, **btn_style)
@@ -770,6 +790,7 @@ class JarvisWindowsApp:
         tk.Button(self.ctrl_bar, text="COPY", command=self.copy_text, **btn_style).pack(side="left", padx=1)
         self.pin_btn = tk.Button(self.ctrl_bar, text="pin", command=self.toggle_pin, **btn_style)
         self.pin_btn.pack(side="left", padx=1)
+        tk.Button(self.ctrl_bar, text="⛶ FULL", command=self.enter_fullscreen_hud, fg="#00e5ff", bg="#12263a", activebackground="#1e3a5f", activeforeground="#ffffff", bd=0, font=("Consolas", 8, "bold"), padx=6, pady=1, cursor="hand2").pack(side="left", padx=1)
         tk.Button(self.ctrl_bar, text="⚙", command=self.open_settings_dialog, **btn_style).pack(side="left", padx=1)
         tk.Button(self.ctrl_bar, text="✕", command=self.hide_hud, **btn_style).pack(side="left", padx=1)
 
@@ -916,10 +937,405 @@ class JarvisWindowsApp:
         else:
             self.fade_job = self.root.after(16, lambda: self._animate_fade(target_alpha, on_done))
 
+    # =========================================================================
+    # IRON MAN FULLSCREEN HOLOGRAPHIC HUD MODE (Alt+F / FULL <-> COLLAPSE)
+    # =========================================================================
+    def _build_fullscreen_window(self):
+        self.fs_win = tk.Toplevel(self.root)
+        self.fs_win.overrideredirect(True)
+        self.fs_win.attributes("-topmost", True)
+        self.fs_win.configure(bg="#020710")
+        try:
+            self.fs_win.attributes("-alpha", 0.94)
+        except Exception:
+            pass
+        self.fs_w = self.root.winfo_screenwidth()
+        self.fs_h = self.root.winfo_screenheight()
+        self.fs_canvas = tk.Canvas(
+            self.fs_win, width=self.fs_w, height=self.fs_h,
+            bg="#020710", highlightthickness=0
+        )
+        self.fs_canvas.pack(fill="both", expand=True)
+        self.fs_win.bind("<Escape>", lambda e: self.collapse_fullscreen_hud())
+
+        # Bottom tactical command bar (embedded input + controls)
+        self.fs_bar = tk.Frame(self.fs_canvas, bg="#041020", highlightbackground="#0ea5e9", highlightthickness=1)
+        self.fs_entry = tk.Entry(
+            self.fs_bar, bg="#041020", fg="#e0f2fe", insertbackground="#00e5ff",
+            relief="flat", font=("Consolas", 12), width=36
+        )
+        self.fs_entry.pack(side="left", fill="x", expand=True, ipady=7, padx=(14, 10))
+        self.fs_entry.bind("<Return>", self._on_fs_submit)
+        self.fs_entry.bind("<Escape>", lambda e: self.collapse_fullscreen_hud())
+
+        bstyle = {
+            "bg": "#082038", "fg": "#7dd3fc", "activebackground": "#0ea5e9", "activeforeground": "#020710",
+            "bd": 0, "font": ("Consolas", 9, "bold"), "padx": 10, "pady": 6, "cursor": "hand2"
+        }
+        tk.Button(self.fs_bar, text="🎙 TALK", command=lambda: self.toggle_voice_capture("ASK"), **bstyle).pack(side="left", padx=2)
+        tk.Button(self.fs_bar, text="✍ VOXA", command=lambda: self.toggle_voice_capture("DICTATE"), **bstyle).pack(side="left", padx=2)
+        self.fs_mode_btn = tk.Button(self.fs_bar, text="VOL" if JARVIS_VOICE_ENABLED else "MUTE", command=self.toggle_voice, **bstyle)
+        self.fs_mode_btn.pack(side="left", padx=2)
+        self.fs_mic_mute_btn = tk.Button(
+            self.fs_bar,
+            text="🔇 MIC OFF" if self.mic_muted else "🎤 MIC ON",
+            fg="#fb7185" if self.mic_muted else "#34d399",
+            bg="#2b1219" if self.mic_muted else "#082038",
+            activebackground="#1e293b", activeforeground="#ffffff",
+            bd=0, font=("Consolas", 9, "bold"), padx=10, pady=6, cursor="hand2",
+            command=self.toggle_mic_mute,
+        )
+        self.fs_mic_mute_btn.pack(side="left", padx=2)
+        self.fs_convo_btn = tk.Button(self.fs_bar, text="CONVO" if self.convo_mode else "convo", command=self.toggle_convo_mode, **bstyle)
+        self.fs_convo_btn.pack(side="left", padx=2)
+        self.fs_clap_btn = tk.Button(self.fs_bar, text="CLAP" if self.clap_wake_enabled else "clap", command=self.toggle_clap_wake, **bstyle)
+        self.fs_clap_btn.pack(side="left", padx=2)
+        tk.Button(self.fs_bar, text="+NEW", command=self.clear_conversation, **bstyle).pack(side="left", padx=2)
+        tk.Button(self.fs_bar, text="⚙", command=self.open_settings_dialog, **bstyle).pack(side="left", padx=2)
+        tk.Button(
+            self.fs_bar, text="↙ COLLAPSE", command=self.collapse_fullscreen_hud,
+            bg="#0c3a54", fg="#00e5ff", activebackground="#00e5ff", activeforeground="#020710",
+            bd=0, font=("Consolas", 9, "bold"), padx=12, pady=6, cursor="hand2"
+        ).pack(side="left", padx=(4, 2))
+        tk.Button(self.fs_bar, text="✕", command=self.hide_hud, **bstyle).pack(side="left", padx=(2, 8))
+
+        self.fs_bar_win_id = None
+        self._draw_fs_static()
+        self.fs_win.withdraw()
+
+    def _draw_fs_static(self):
+        c = self.fs_canvas
+        c.delete("fs_static")
+        w, h = self.fs_w, self.fs_h
+        step = max(56, int(min(w, h) / 14))
+        # Subtle Stark holographic blueprint grid
+        for x in range(0, w, step):
+            c.create_line(x, 0, x, h, fill="#061626", width=1, tags="fs_static")
+        for y in range(0, h, step):
+            c.create_line(0, y, w, y, fill="#061626", width=1, tags="fs_static")
+
+        # Corner targeting brackets
+        bl = int(min(w, h) * 0.055)
+        pad = 22
+        bcol = "#00d4ff"
+        for (x1, y1, sx, sy) in (
+            (pad, pad, 1, 1),
+            (w - pad, pad, -1, 1),
+            (pad, h - pad, 1, -1),
+            (w - pad, h - pad, -1, -1),
+        ):
+            c.create_line(x1, y1, x1 + sx * bl, y1, fill=bcol, width=2.4, tags="fs_static")
+            c.create_line(x1, y1, x1, y1 + sy * bl, fill=bcol, width=2.4, tags="fs_static")
+            c.create_line(x1 + sx * 10, y1 + sy * 10, x1 + sx * int(bl * 0.45), y1 + sy * 10, fill="#f59e0b", width=1.2, tags="fs_static")
+
+        # Top holographic header line
+        c.create_line(pad + bl + 16, pad + 6, w - pad - bl - 16, pad + 6, fill="#0b3b5a", width=1.4, tags="fs_static")
+        c.create_text(pad + bl + 24, pad + 20, text="STARK INDUSTRIES  //  J.A.R.V.I.S. MARK VII HOLOGRAPHIC INTERFACE", fill="#38bdf8", font=("Consolas", 10, "bold"), anchor="w", tags="fs_static")
+        c.create_text(w - pad - bl - 24, pad + 20, text="ALT+F: COLLAPSE  ·  ALT+M: MIC  ·  ALT+S: TALK  ·  ESC: MINI HUD", fill="#64748b", font=("Consolas", 9, "bold"), anchor="e", tags="fs_static")
+
+        # Subtle horizon crosshairs behind arc reactor
+        cx, cy = w // 2, int(h * 0.43)
+        c.create_line(int(w * 0.27), cy, int(w * 0.73), cy, fill="#07223a", width=1, dash=(6, 8), tags="fs_static")
+        c.create_line(cx, int(h * 0.12), cx, int(h * 0.72), fill="#07223a", width=1, dash=(6, 8), tags="fs_static")
+
+        # Place bottom tactical bar
+        bar_w = min(w - 80, 1080)
+        if self.fs_bar_win_id is not None:
+            c.delete(self.fs_bar_win_id)
+        self.fs_bar_win_id = c.create_window(cx, h - 54, anchor="center", window=self.fs_bar, width=bar_w)
+
+    def _refresh_fs_stats(self):
+        now = time.time()
+        if now - self._fs_stats_ts < 1.2:
+            return
+        self._fs_stats_ts = now
+        if not HAS_PSUTIL:
+            return
+        try:
+            cpu = psutil.cpu_percent(interval=None)
+            vm = psutil.virtual_memory()
+            disk = psutil.disk_usage("C:\\")
+            bat_obj = psutil.sensors_battery()
+            bat_str = f"{int(bat_obj.percent)}% {'CHG' if bat_obj.power_plugged else 'BAT'}" if bat_obj else "AC POWER"
+            net = psutil.net_io_counters()
+            up_kbs = dn_kbs = 0.0
+            if self._fs_last_net is not None:
+                prev_t, prev_s, prev_r = self._fs_last_net
+                dt = max(0.2, now - prev_t)
+                up_kbs = max(0.0, (net.bytes_sent - prev_s) / dt / 1024.0)
+                dn_kbs = max(0.0, (net.bytes_recv - prev_r) / dt / 1024.0)
+            self._fs_last_net = (now, net.bytes_sent, net.bytes_recv)
+            self._fs_stats = {
+                "cpu": cpu,
+                "ram_pct": vm.percent,
+                "ram_used": vm.used / (1024 ** 3),
+                "ram_tot": vm.total / (1024 ** 3),
+                "disk_pct": disk.percent,
+                "bat": bat_str,
+                "net_up": up_kbs,
+                "net_dn": dn_kbs,
+                "procs": len(psutil.pids()),
+            }
+        except Exception:
+            pass
+
+    def _draw_fs_frame(self):
+        self._refresh_fs_stats()
+        c = self.fs_canvas
+        c.delete("fs_dyn")
+        self.wave_phase += 0.22
+        t = self.wave_phase
+        w, h = self.fs_w, self.fs_h
+        scale = min(w / 1920.0, h / 1080.0)
+        cx, cy = w // 2, int(h * 0.43)
+
+        mode = self.wave_mode
+        if mode == "IDLE" and HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+            mode = "SPEAKING"
+
+        if mode == "LISTENING":
+            accent, accent2, core, glow, gold = "#10b981", "#34d399", "#053326", "#065f46", "#38bdf8"
+        elif mode == "THINKING":
+            accent, accent2, core, glow, gold = "#a855f7", "#c084fc", "#1a113b", "#3b0764", "#38bdf8"
+        elif mode == "SPEAKING":
+            accent, accent2, core, glow, gold = "#00e5ff", "#38bdf8", "#07284a", "#0c4a6e", "#f59e0b"
+        else:
+            accent, accent2, core, glow, gold = "#00d4ff", "#0ea5e9", "#06213d", "#083358", "#f59e0b"
+
+        # -----------------------------------------------------------------
+        # CENTERPIECE: MULTI-RING ROTATING IRON MAN ARC REACTOR CORE
+        # -----------------------------------------------------------------
+        R_outer = int(205 * max(0.7, scale))
+        R_mid = int(158 * max(0.7, scale))
+        R_eq = int(112 * max(0.7, scale))
+        amp_boost = (self.mic_level * 22.0 * scale) if mode == "LISTENING" else 0.0
+        breathe = 1.0 + 0.035 * math.sin(t * 0.7)
+        R_core = int(76 * max(0.7, scale) * breathe + amp_boost * 0.45)
+
+        # Ambient reactor halo & shockwave pulse
+        c.create_oval(cx - R_outer - 22, cy - R_outer - 22, cx + R_outer + 22, cy + R_outer + 22, outline="#0a2d4a", width=1.2, tags="fs_dyn")
+        if mode in ("LISTENING", "THINKING", "SPEAKING"):
+            rip = (t * 0.11) % 1.0
+            rr = R_eq + rip * (R_outer - R_eq + 36)
+            c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=accent, width=1.5, tags="fs_dyn")
+
+        # Outer compass degree ticks (slow clockwise rotation)
+        rot1 = t * 4.2
+        for i in range(60):
+            ang = math.radians(i * 6 + rot1)
+            major = (i % 5 == 0)
+            r0 = R_outer - (12 if major else 5)
+            r1 = R_outer + (4 if major else 0)
+            c.create_line(
+                cx + math.cos(ang) * r0, cy + math.sin(ang) * r0,
+                cx + math.cos(ang) * r1, cy + math.sin(ang) * r1,
+                fill=gold if (i % 15 == 0) else (accent if major else "#0d4a6e"),
+                width=2.0 if major else 1.0, tags="fs_dyn"
+            )
+
+        # Outer segmented armored arcs (clockwise)
+        for seg_deg in (0, 90, 180, 270):
+            c.create_arc(
+                cx - R_outer + 18, cy - R_outer + 18, cx + R_outer - 18, cy + R_outer - 18,
+                start=seg_deg + rot1 * 1.4, extent=58, style="arc", outline=accent, width=3.5, tags="fs_dyn"
+            )
+
+        # Middle counter-rotating dashed arcs
+        rot2 = -t * 7.5
+        for seg_deg in (0, 72, 144, 216, 288):
+            c.create_arc(
+                cx - R_mid, cy - R_mid, cx + R_mid, cy + R_mid,
+                start=seg_deg + rot2, extent=44, style="arc", outline=gold if seg_deg == 0 else accent2, width=2.4, tags="fs_dyn"
+            )
+        c.create_oval(cx - R_mid + 12, cy - R_mid + 12, cx + R_mid - 12, cy + R_mid - 12, outline="#0c4a6e", width=1.2, dash=(4, 6), tags="fs_dyn")
+
+        # Radial 36-bar acoustic equalizer around the core
+        n_bars = 36
+        for i in range(n_bars):
+            ang = math.radians(i * (360.0 / n_bars) + t * 2.0)
+            if mode == "LISTENING":
+                amp = max(0.20, min(1.0, self.mic_level * 2.8))
+                val = (0.2 + 0.8 * abs(math.sin(t * 1.5 + i * 0.6))) * amp
+            elif mode == "SPEAKING":
+                val = 0.25 + 0.75 * abs(math.sin(t * 1.2 + i * 0.5) * math.cos(t * 0.45 + i * 0.35))
+            elif mode == "THINKING":
+                val = 0.18 + 0.72 * (0.5 + 0.5 * math.sin(t * 1.1 - i * 0.38))
+            else:
+                val = 0.12 + 0.10 * math.sin(t * 0.38 + i * 0.55)
+            blen = max(5, val * 36 * max(0.7, scale))
+            r0 = R_eq
+            r1 = R_eq + blen
+            col = "#e0f2fe" if (i % 9 == 0) else accent
+            c.create_line(
+                cx + math.cos(ang) * r0, cy + math.sin(ang) * r0,
+                cx + math.cos(ang) * r1, cy + math.sin(ang) * r1,
+                fill=col, width=2.8, tags="fs_dyn"
+            )
+
+        # Glowing Arc Reactor Core Orb
+        c.create_oval(cx - R_core - 10, cy - R_core - 10, cx + R_core + 10, cy + R_core + 10, fill=glow, outline="", stipple="gray25", tags="fs_dyn")
+        c.create_oval(cx - R_core, cy - R_core, cx + R_core, cy + R_core, fill=core, outline=accent, width=2.4, tags="fs_dyn")
+        c.create_oval(cx - R_core * 0.72, cy - R_core * 0.72, cx + R_core * 0.72, cy + R_core * 0.72, fill="#083358", outline="#bae6fd", width=1.4, tags="fs_dyn")
+        # Inner triangular Stark Mark-VII silhouette
+        tri_r = R_core * 0.48
+        tri_pts = []
+        for k in range(3):
+            a = math.radians(90 + k * 120 + math.sin(t * 0.4) * 3.0)
+            tri_pts.extend([cx + math.cos(a) * tri_r, cy + math.sin(a) * tri_r])
+        c.create_polygon(tri_pts, fill="#0ea5e9", outline="#e0f2fe", width=1.8, tags="fs_dyn")
+        c.create_text(cx, cy - 3, text="J.A.R.V.I.S.", fill="#f8fafc", font=("Consolas", max(9, int(11 * scale)), "bold"), tags="fs_dyn")
+        c.create_text(cx, cy + 14, text=mode, fill=gold if mode != "IDLE" else "#7dd3fc", font=("Consolas", max(7, int(8 * scale)), "bold"), tags="fs_dyn")
+
+        # -----------------------------------------------------------------
+        # LEFT WING: LIVE SYSTEM DIAGNOSTICS PANEL
+        # -----------------------------------------------------------------
+        pw = min(310, int(w * 0.21))
+        px = 38
+        py = int(h * 0.14)
+        st = self._fs_stats
+        c.create_rectangle(px, py, px + pw, py + 370, fill="#040d1a", outline="#0c4a6e", width=1.3, tags="fs_dyn")
+        c.create_line(px, py + 28, px + pw, py + 28, fill=accent, width=1.2, tags="fs_dyn")
+        c.create_text(px + 12, py + 14, text="▸ SYS.DIAGNOSTICS", fill=accent, font=("Consolas", 10, "bold"), anchor="w", tags="fs_dyn")
+        c.create_text(px + pw - 10, py + 14, text="LIVE", fill=gold, font=("Consolas", 8, "bold"), anchor="e", tags="fs_dyn")
+
+        def _meter(row_y, label, pct, detail, bar_col):
+            c.create_text(px + 12, row_y, text=label, fill="#94a3b8", font=("Consolas", 9, "bold"), anchor="w", tags="fs_dyn")
+            c.create_text(px + pw - 12, row_y, text=detail, fill="#e0f2fe", font=("Consolas", 9, "bold"), anchor="e", tags="fs_dyn")
+            bx1, bx2 = px + 12, px + pw - 12
+            by1, by2 = row_y + 11, row_y + 20
+            c.create_rectangle(bx1, by1, bx2, by2, fill="#081a2e", outline="#0e3a5e", width=1, tags="fs_dyn")
+            fill_w = max(2, int((bx2 - bx1) * max(0.0, min(100.0, pct)) / 100.0))
+            c.create_rectangle(bx1, by1, bx1 + fill_w, by2, fill=bar_col, outline="", tags="fs_dyn")
+
+        _meter(py + 50, "CPU LOAD", st["cpu"], f"{st['cpu']:.0f}%", gold if st["cpu"] > 80 else accent)
+        _meter(py + 96, "MEMORY", st["ram_pct"], f"{st['ram_used']:.1f}/{st['ram_tot']:.0f} GB", gold if st["ram_pct"] > 85 else "#38bdf8")
+        _meter(py + 142, "DISK C:", st["disk_pct"], f"{st['disk_pct']:.0f}%", "#22d3ee")
+
+        up_s = int(time.time() - self._fs_start_time)
+        hh, rem = divmod(up_s, 3600)
+        mm, ss = divmod(rem, 60)
+        kv_rows = [
+            ("POWER", st["bat"]),
+            ("NET DOWN", f"{st['net_dn']:.1f} KB/s"),
+            ("NET UP", f"{st['net_up']:.1f} KB/s"),
+            ("PROCESSES", str(st["procs"])),
+            ("UPTIME", f"{hh:02d}:{mm:02d}:{ss:02d}"),
+            ("MIC INPUT", "MUTED" if self.mic_muted else "LIVE"),
+            ("CLAP WAKE", "PAUSED (MUTED)" if self.mic_muted else ("ENABLED" if self.clap_wake_enabled else "PAUSED")),
+            ("CONVO MODE", "LOOP ON" if self.convo_mode else "SINGLE TURN"),
+            ("VOICE OUT", "ONLINE" if JARVIS_VOICE_ENABLED else "MUTED"),
+        ]
+        ry = py + 186
+        c.create_line(px + 12, ry - 12, px + pw - 12, ry - 12, fill="#0b3554", width=1, tags="fs_dyn")
+        for k, v in kv_rows:
+            vcol = "#fb7185" if v in ("MUTED", "PAUSED (MUTED)") else ("#34d399" if v in ("ENABLED", "ONLINE", "LOOP ON", "LIVE") else ("#94a3b8" if v == "PAUSED" else "#e0f2fe"))
+            c.create_text(px + 12, ry, text=k, fill="#64748b", font=("Consolas", 9), anchor="w", tags="fs_dyn")
+            c.create_text(px + pw - 12, ry, text=v, fill=vcol, font=("Consolas", 9, "bold"), anchor="e", tags="fs_dyn")
+            ry += 20
+
+        # -----------------------------------------------------------------
+        # RIGHT WING: CLOCK, AI ENGINE & CONVERSATION FEED
+        # -----------------------------------------------------------------
+        rx = w - pw - 38
+        c.create_rectangle(rx, py, rx + pw, py + 370, fill="#040d1a", outline="#0c4a6e", width=1.3, tags="fs_dyn")
+        c.create_line(rx, py + 28, rx + pw, py + 28, fill=accent, width=1.2, tags="fs_dyn")
+        c.create_text(rx + 12, py + 14, text="▸ TACTICAL.FEED", fill=accent, font=("Consolas", 10, "bold"), anchor="w", tags="fs_dyn")
+        c.create_text(rx + pw - 10, py + 14, text="SYNCED", fill="#34d399", font=("Consolas", 8, "bold"), anchor="e", tags="fs_dyn")
+
+        now_dt = datetime.now()
+        c.create_text(rx + 14, py + 58, text=now_dt.strftime("%H:%M:%S"), fill="#f0f9ff", font=("Consolas", 26, "bold"), anchor="w", tags="fs_dyn")
+        c.create_text(rx + 14, py + 84, text=now_dt.strftime("%A, %d %b %Y").upper(), fill=accent2, font=("Consolas", 9, "bold"), anchor="w", tags="fs_dyn")
+
+        engine = "GROQ WHISPER/LLAMA" if GROQ_API_KEY else ("GEMINI 3.1 FLASH-LITE" if GEMINI_API_KEY else ("TNSA" if API_KEY else "BACKUP"))
+        c.create_line(rx + 12, py + 100, rx + pw - 12, py + 100, fill="#0b3554", width=1, tags="fs_dyn")
+        c.create_text(rx + 12, py + 116, text="AI CORE:", fill="#64748b", font=("Consolas", 9), anchor="w", tags="fs_dyn")
+        c.create_text(rx + pw - 12, py + 116, text=engine, fill=gold, font=("Consolas", 8, "bold"), anchor="e", tags="fs_dyn")
+        c.create_text(rx + 12, py + 136, text="STATUS:", fill="#64748b", font=("Consolas", 9), anchor="w", tags="fs_dyn")
+        c.create_text(rx + pw - 12, py + 136, text=self.status_text_val[:24], fill=accent, font=("Consolas", 8, "bold"), anchor="e", tags="fs_dyn")
+        c.create_line(rx + 12, py + 152, rx + pw - 12, py + 152, fill="#0b3554", width=1, tags="fs_dyn")
+        c.create_text(rx + 12, py + 166, text="RECENT COMMS", fill="#7dd3fc", font=("Consolas", 8, "bold"), anchor="w", tags="fs_dyn")
+
+        fy = py + 184
+        for msg in self.history[-5:]:
+            role = "SIR" if msg.get("role") == "user" else "JARVIS"
+            col = gold if role == "SIR" else "#e0f2fe"
+            snippet = str(msg.get("content", "")).replace("\n", " ").strip()
+            if len(snippet) > 68:
+                snippet = snippet[:65] + "..."
+            c.create_text(rx + 12, fy, text=f"[{role}] {snippet}", fill=col, font=("Segoe UI", 8), width=pw - 24, anchor="nw", justify="left", tags="fs_dyn")
+            fy += 35
+            if fy > py + 345:
+                break
+
+        # -----------------------------------------------------------------
+        # PROMINENT LIVE SPOKEN CAPTION BOX BELOW THE ARC REACTOR
+        # -----------------------------------------------------------------
+        cap_w = min(w - 2 * pw - 130, 820)
+        cap_w = max(460, cap_w)
+        cap_y = min(h - 150, cy + R_outer + 34)
+        c.create_rectangle(cx - cap_w // 2, cap_y - 12, cx + cap_w // 2, cap_y + 72, fill="#041020", outline=accent, width=1.4, tags="fs_dyn")
+        c.create_text(cx - cap_w // 2 + 12, cap_y + 2, text=f"▸ {self.status_text_val}", fill=accent, font=("Consolas", 8, "bold"), anchor="w", tags="fs_dyn")
+        c.create_text(cx, cap_y + 38, text=self.sub_text_val, fill="#f8fafc", font=("Segoe UI", 13), width=cap_w - 32, anchor="center", justify="center", tags="fs_dyn")
+
+    def _on_fs_submit(self, _event=None):
+        query = self.fs_entry.get().strip()
+        self.fs_entry.delete(0, "end")
+        if query:
+            threading.Thread(target=self.process_query, args=(query, False), daemon=True).start()
+
+    def enter_fullscreen_hud(self):
+        if self.fs_mode:
+            return
+        self.fs_mode = True
+        if self.hide_job:
+            try:
+                self.root.after_cancel(self.hide_job)
+            except Exception:
+                pass
+            self.hide_job = None
+        # Hide compact pill
+        self._set_hud_hover(False)
+        self.hud_visible = False
+        self.hud.withdraw()
+        # Size and display fullscreen Iron Man HUD
+        self.fs_w = self.root.winfo_screenwidth()
+        self.fs_h = self.root.winfo_screenheight()
+        self.fs_canvas.configure(width=self.fs_w, height=self.fs_h)
+        self._draw_fs_static()
+        self.fs_win.geometry(f"{self.fs_w}x{self.fs_h}+0+0")
+        self.fs_mode_btn.configure(text="VOL" if JARVIS_VOICE_ENABLED else "MUTE")
+        self.fs_mic_mute_btn.configure(
+            text="🔇 MIC OFF" if self.mic_muted else "🎤 MIC ON",
+            fg="#fb7185" if self.mic_muted else "#34d399",
+            bg="#2b1219" if self.mic_muted else "#082038",
+        )
+        self.fs_convo_btn.configure(text="CONVO" if self.convo_mode else "convo")
+        self.fs_clap_btn.configure(text="CLAP" if self.clap_wake_enabled else "clap")
+        self.fs_win.deiconify()
+        self.fs_win.lift()
+        self.fs_entry.focus_force()
+
+    def collapse_fullscreen_hud(self):
+        if not self.fs_mode:
+            return
+        self.fs_mode = False
+        self.fs_win.withdraw()
+        self.show_hud(self.last_text, status="MINI HUD · ALT+F FULLSCREEN", duration_ms=12000, wave_mode=self.wave_mode)
+
+    def toggle_fullscreen_hud(self):
+        if self.fs_mode:
+            self.collapse_fullscreen_hud()
+        else:
+            self.enter_fullscreen_hud()
+
     def _start_wave_loop(self):
         self._draw_wave_frame()
 
     def _draw_wave_frame(self):
+        if self.fs_mode:
+            self._draw_fs_frame()
+            self.root.after(40, self._draw_wave_frame)
+            return
         if self.hud_visible:
             c = self.hud_canvas
             c.delete("dyn")
@@ -1045,9 +1461,12 @@ class JarvisWindowsApp:
         self.sub_text_val = text
         default_status = "ONLINE" if JARVIS_VOICE_ENABLED else "SILENT"
         self.status_text_val = status or default_status
+        if self.fs_mode:
+            self.fs_win.lift()
+            return
 
         # Dynamically size pill height cleanly to fit wrapped lines!
-        self.hud_w = 580
+        self.hud_w = 640
         est_lines = max(1, math.ceil(len(text) / 62))
         self.hud_h = max(72, min(220, 44 + est_lines * 21))
         self.hud_canvas.configure(width=self.hud_w, height=self.hud_h)
@@ -1080,6 +1499,9 @@ class JarvisWindowsApp:
         self.pin_btn.configure(text="pin")
         self._set_hud_hover(False)
         self.wave_mode = "IDLE"
+        if self.fs_mode:
+            self.fs_mode = False
+            self.fs_win.withdraw()
         if HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
 
@@ -1100,13 +1522,49 @@ class JarvisWindowsApp:
         self.convo_mode = not self.convo_mode
         self.prefs["convo_mode"] = self.convo_mode
         save_prefs(self.prefs)
-        self.convo_btn.configure(text="CONVO" if self.convo_mode else "convo")
+        lbl = "CONVO" if self.convo_mode else "convo"
+        self.convo_btn.configure(text=lbl)
+        if hasattr(self, "fs_convo_btn"):
+            self.fs_convo_btn.configure(text=lbl)
+
+    def _sync_mic_mute_ui(self):
+        if hasattr(self, "mic_mute_btn"):
+            self.mic_mute_btn.configure(
+                text="MIC OFF" if self.mic_muted else "MIC ON",
+                fg="#fb7185" if self.mic_muted else "#34d399",
+                bg="#2b1219" if self.mic_muted else "#121a28",
+            )
+        if hasattr(self, "fs_mic_mute_btn"):
+            self.fs_mic_mute_btn.configure(
+                text="🔇 MIC OFF" if self.mic_muted else "🎤 MIC ON",
+                fg="#fb7185" if self.mic_muted else "#34d399",
+                bg="#2b1219" if self.mic_muted else "#082038",
+            )
+
+    def set_mic_muted(self, muted: bool):
+        self.mic_muted = bool(muted)
+        self.prefs["mic_muted"] = self.mic_muted
+        save_prefs(self.prefs)
+        if self.mic_muted and self.is_recording:
+            self.record_stop_event.set()
+            self.wave_mode = "IDLE"
+        self._sync_mic_mute_ui()
+        if self.mic_muted:
+            self.show_hud("Microphone muted, sir. Clap wake and listening are paused (Alt+M to unmute).", status="🔇 MIC MUTED", duration_ms=5000, wave_mode="IDLE")
+        else:
+            self.show_hud("Microphone live, sir. Ready whenever you speak or clap.", status="🎤 MIC LIVE", duration_ms=4000, wave_mode="IDLE")
+
+    def toggle_mic_mute(self):
+        self.set_mic_muted(not self.mic_muted)
 
     def toggle_clap_wake(self):
         self.clap_wake_enabled = not self.clap_wake_enabled
         self.prefs["clap_wake"] = self.clap_wake_enabled
         save_prefs(self.prefs)
-        self.clap_btn.configure(text="CLAP" if self.clap_wake_enabled else "clap")
+        lbl = "CLAP" if self.clap_wake_enabled else "clap"
+        self.clap_btn.configure(text=lbl)
+        if hasattr(self, "fs_clap_btn"):
+            self.fs_clap_btn.configure(text=lbl)
         msg = "Double-clap wake enabled, sir. Clap twice anytime to summon me." if self.clap_wake_enabled else "Double-clap wake paused, sir."
         self.show_hud(msg, status="CLAP WAKE", duration_ms=5000)
 
@@ -1122,12 +1580,12 @@ class JarvisWindowsApp:
         cooldown_until = 0.0
 
         while True:
-            if not self.clap_wake_enabled or self.is_recording:
+            if not self.clap_wake_enabled or self.mic_muted or self.is_recording:
                 time.sleep(0.35)
                 continue
             try:
                 with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block, device=self.mic_device) as stream:
-                    while self.clap_wake_enabled and not self.is_recording:
+                    while self.clap_wake_enabled and not self.mic_muted and not self.is_recording:
                         data, _ = stream.read(block)
                         now = time.monotonic()
                         speaking_now = HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy()
@@ -1183,7 +1641,10 @@ class JarvisWindowsApp:
         global JARVIS_VOICE_ENABLED
         JARVIS_VOICE_ENABLED = not JARVIS_VOICE_ENABLED
         set_key(str(ENV_FILE), "JARVIS_VOICE_ENABLED", "1" if JARVIS_VOICE_ENABLED else "0")
-        self.mode_btn.configure(text="VOL" if JARVIS_VOICE_ENABLED else "MUTE")
+        lbl = "VOL" if JARVIS_VOICE_ENABLED else "MUTE"
+        self.mode_btn.configure(text=lbl)
+        if hasattr(self, "fs_mode_btn"):
+            self.fs_mode_btn.configure(text=lbl)
         if not JARVIS_VOICE_ENABLED and HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
 
@@ -1268,6 +1729,9 @@ class JarvisWindowsApp:
             return
         if self.is_recording:
             self.record_stop_event.set()
+            return
+        if self.mic_muted:
+            self.show_hud("Microphone is muted, sir. Click MIC OFF or press Alt+M to unmute.", status="🔇 MIC MUTED", duration_ms=4500, wave_mode="IDLE")
             return
 
         selected_text = ""
@@ -1461,7 +1925,7 @@ class JarvisWindowsApp:
             pass
         finally:
             self.wave_mode = "IDLE"
-            if trigger_followup and self.convo_mode and HAS_AUDIO and not self.is_recording:
+            if trigger_followup and self.convo_mode and not self.mic_muted and HAS_AUDIO and not self.is_recording:
                 time.sleep(0.25)
                 self.root.after(0, lambda: self.toggle_voice_capture("ASK"))
 
@@ -1554,6 +2018,47 @@ class JarvisWindowsApp:
     # =========================================================================
     # ACTUALLY USEFUL WINDOWS 10/11 PC CONTROLS (OPEN/CLOSE APPS, TIMERS, ETC.)
     # =========================================================================
+    def _find_installed_shortcut(self, target: str) -> Path | None:
+        t = target.lower().strip().rstrip(".!?")
+        tn = re.sub(r"[^a-z0-9]+", "", t)
+        if not tn:
+            return None
+        roots = [
+            Path.home() / "Desktop",
+            Path.home() / "OneDrive" / "Desktop",
+            Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop",
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        found: dict[str, Path] = {}
+        for root in roots:
+            if not root.exists():
+                continue
+            for p in root.rglob("*"):
+                if p.suffix.lower() not in (".lnk", ".url"):
+                    continue
+                key = p.stem.lower().strip()
+                if "uninstall" in key:
+                    continue
+                found.setdefault(key, p)
+        if t in found:
+            return found[t]
+        norm_map: dict[str, Path] = {}
+        for k, p in found.items():
+            nk = re.sub(r"[^a-z0-9]+", "", k)
+            if nk and nk not in norm_map:
+                norm_map[nk] = p
+        if tn in norm_map:
+            return norm_map[tn]
+        hits = difflib.get_close_matches(tn, list(norm_map.keys()), n=1, cutoff=0.75)
+        if hits:
+            return norm_map[hits[0]]
+        if len(tn) >= 5:
+            for nk, p in norm_map.items():
+                if tn in nk:
+                    return p
+        return None
+
     def open_windows_app(self, target: str) -> str:
         t = target.lower().strip().rstrip(".!?")
         if t.startswith("http://") or t.startswith("https://"):
@@ -1572,6 +2077,13 @@ class JarvisWindowsApp:
                 return f"Launching {target.title()}, sir."
             except Exception as e:
                 return f"Could not launch {target}, sir: {e}"
+        shortcut = self._find_installed_shortcut(target)
+        if shortcut:
+            try:
+                os.startfile(str(shortcut))
+                return f"Launching {shortcut.stem}, sir."
+            except Exception as e:
+                return f"Could not launch {shortcut.stem}, sir: {e}"
         # Generic fallback: try Start menu / PATH / .com website
         try:
             subprocess.Popen(f'start "" "{target}"', shell=True)
@@ -1738,6 +2250,18 @@ class JarvisWindowsApp:
     # =========================================================================
     def _try_instant_shortcut(self, prompt: str) -> str | None:
         q = prompt.lower().strip().rstrip("?.!")
+        if q in {"mute mic", "mute microphone", "mic off", "turn off mic", "stop listening", "disable mic"}:
+            self.root.after(0, lambda: self.set_mic_muted(True))
+            return "Microphone muted, sir. Press Alt+M whenever you want me listening again."
+        if q in {"unmute mic", "unmute microphone", "mic on", "turn on mic", "start listening", "enable mic"}:
+            self.root.after(0, lambda: self.set_mic_muted(False))
+            return "Microphone unmuted, sir. Standing by."
+        if q in {"fullscreen", "full screen", "fullscreen mode", "full screen mode", "iron man mode", "expand hud", "expand", "open fullscreen", "suit mode", "workshop mode"}:
+            self.root.after(0, self.enter_fullscreen_hud)
+            return "Engaging full holographic interface, sir."
+        if q in {"collapse", "collapse hud", "mini mode", "compact mode", "exit fullscreen", "exit full screen", "minimize hud", "small mode"}:
+            self.root.after(0, self.collapse_fullscreen_hud)
+            return "Collapsing to compact HUD, sir."
         if q in {"new chat", "clear chat", "clear memory", "reset chat", "forget conversation"}:
             return self.run_windows_action("clear_memory")
         if q in {"system stats", "pc stats", "cpu", "ram", "check ram", "check cpu", "diagnostics"}:
