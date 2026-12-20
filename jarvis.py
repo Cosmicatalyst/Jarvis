@@ -531,27 +531,43 @@ def set_hud_card(
 
 
 def play_speech_async(text: str, voice: str | None = None) -> None:
-    """Synthesizes and plays speech in a detached background process so the text box appears immediately."""
+    """Synthesizes and plays speech in a detached background process so the HUD appears immediately."""
     chosen_voice = voice or JARVIS_VOICE
-    af_arg = (
-        "--af='lavfi=[aecho=0.8:0.88:10:0.12,highpass=f=100,treble=g=2]'"
-        if JARVIS_HUD_FILTER
-        else ""
-    )
     subprocess.run(
         ["pkill", "-f", "mpv.*jarvis_speech"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    helper_code = (
-        "import asyncio, subprocess, edge_tts, sys\n"
-        "text, voice, rate, pitch, mp3 = sys.argv[1:6]\n"
-        "try:\n"
-        "    asyncio.run(edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(mp3))\n"
-        f"    subprocess.run(f'mpv --no-video --really-quiet {af_arg} \"{{mp3}}\"', shell=True)\n"
-        "except Exception:\n"
-        "    subprocess.run(['espeak-ng', '-s', '175', text])\n"
-    )
+    helper_code = """
+import asyncio, shutil, subprocess, sys, traceback
+from pathlib import Path
+import edge_tts
+
+text, voice, rate, pitch, mp3, use_filter = sys.argv[1:7]
+log_path = Path("/tmp/jarvis_audio.log")
+try:
+    asyncio.run(edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(mp3))
+    if shutil.which("mpv"):
+        cmd = ["mpv", "--no-video", "--really-quiet"]
+        if use_filter == "1":
+            cmd.append("--af=lavfi=[aecho=0.8:0.88:10:0.12,highpass=f=100,treble=g=2]")
+        cmd.append(mp3)
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            # Retry cleanly without audio filter in case lavfi fails
+            subprocess.run(["mpv", "--no-video", "--really-quiet", mp3], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("ffplay"):
+        subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", mp3], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("espeak-ng"):
+        subprocess.run(["espeak-ng", "-s", "175", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except Exception as exc:
+    try:
+        log_path.write_text(f"TTS error: {exc}\\n{traceback.format_exc()}", encoding="utf-8")
+    except Exception:
+        pass
+    if shutil.which("espeak-ng"):
+        subprocess.run(["espeak-ng", "-s", "175", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
     subprocess.Popen(
         [
             sys.executable,
@@ -562,9 +578,11 @@ def play_speech_async(text: str, voice: str | None = None) -> None:
             JARVIS_VOICE_RATE,
             JARVIS_VOICE_PITCH,
             str(SPEECH_MP3),
+            "1" if JARVIS_HUD_FILTER else "0",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
 
@@ -836,7 +854,7 @@ def run_tool(action: str) -> str | None:
             ]
         )
         fixed = (res.choices[0].message.content or "").strip()
-        subprocess.run(["wl-copy"], input=fixed.encode("utf-8"))
+        copy_to_wayland_clipboard(fixed)
         return "I have repaired your clipboard contents, sir. Ready to paste."
     elif action == "unread_gmail":
         set_hud_card("Checking your primary Gmail inbox, sir...", active=True, thinking=True, status="GMAIL SYNC")
@@ -891,8 +909,31 @@ def close_linux_app(target: str) -> str:
     return f"{target.title()} does not appear to be running, sir."
 
 
+def copy_to_wayland_clipboard(text: str) -> None:
+    """Copies text to Wayland clipboard cleanly without blocking the Python process."""
+    if shutil.which("wl-copy"):
+        subprocess.Popen(
+            ["wl-copy", "--", text],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    elif shutil.which("xclip"):
+        p = subprocess.Popen(
+            ["xclip", "-selection", "clipboard"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if p.stdin:
+            p.stdin.write(text.encode("utf-8"))
+            p.stdin.close()
+
+
 def transcribe_linux_audio(wav_path: Path) -> str:
     wav_bytes = wav_path.read_bytes()
+    # 1. Groq Whisper (fastest, ultra-accurate if GROQ_API_KEY is set)
     if groq_client:
         try:
             with open(wav_path, "rb") as f:
@@ -902,6 +943,7 @@ def transcribe_linux_audio(wav_path: Path) -> str:
                 return txt
         except Exception:
             pass
+    # 2. Gemini native audio STT (if GEMINI_API_KEY is set)
     if GEMINI_API_KEY:
         b64 = base64.b64encode(wav_bytes).decode("utf-8")
         payload = json.dumps({
@@ -924,7 +966,18 @@ def transcribe_linux_audio(wav_path: Path) -> str:
                     return txt
             except Exception:
                 continue
-    raise RuntimeError("Configure GROQ_API_KEY or GEMINI_API_KEY in ~/jarvis/.env for voice transcription!")
+    # 3. Free Zero-API-Key Google Web Speech fallback via SpeechRecognition!
+    try:
+        import speech_recognition as sr
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(str(wav_path)) as source:
+            audio_data = recognizer.record(source)
+        txt = recognizer.recognize_google(audio_data).strip()
+        if txt:
+            return txt
+    except Exception:
+        pass
+    raise RuntimeError("Could not transcribe speech (add a free GROQ_API_KEY in ~/jarvis/.env for Whisper accuracy, or speak closer to the mic).")
 
 
 def toggle_linux_voice_recording(mode: str = "dictate") -> None:
@@ -945,13 +998,13 @@ def toggle_linux_voice_recording(mode: str = "dictate") -> None:
             VOXA_PID_FILE.unlink()
         except Exception:
             pass
-        time.sleep(0.22)
+        time.sleep(0.28)
 
         if not VOXA_WAV_FILE.exists() or VOXA_WAV_FILE.stat().st_size < 1000:
             set_hud_card("Recording was too short, sir.", active=True, thinking=False, status="VOXA", duration_ms=3500)
             return
 
-        set_hud_card("Transcribing via Whisper...", active=True, thinking=True, status="TRANSCRIBING")
+        set_hud_card("Transcribing your voice...", active=True, thinking=True, status="TRANSCRIBING")
         try:
             raw = transcribe_linux_audio(VOXA_WAV_FILE)
             if not raw:
@@ -959,25 +1012,28 @@ def toggle_linux_voice_recording(mode: str = "dictate") -> None:
                 return
 
             if mode == "dictate":
-                cleaned = clean_jarvis_text(
-                    call_llm([
-                        {
-                            "role": "system",
-                            "content": (
-                                "You are Voxa / Wispr Flow dictation cleaner. Remove filler words (um, uh, like), fix punctuation, "
-                                "and apply backtrack corrections (e.g. '2, actually 3' -> '3'). Output ONLY the clean text."
-                            ),
-                        },
-                        {"role": "user", "content": raw},
-                    ]).choices[0].message.content
-                )
-                subprocess.run(["wl-copy"], input=cleaned.encode("utf-8"))
+                try:
+                    cleaned = clean_jarvis_text(
+                        call_llm([
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are Voxa / Wispr Flow dictation cleaner. Remove filler words (um, uh, like), fix punctuation, "
+                                    "and apply backtrack corrections (e.g. '2, actually 3' -> '3'). Output ONLY the clean text."
+                                ),
+                            },
+                            {"role": "user", "content": raw},
+                        ]).choices[0].message.content
+                    )
+                except Exception:
+                    cleaned = raw
+                copy_to_wayland_clipboard(cleaned)
                 typed = False
                 if shutil.which("wtype"):
-                    subprocess.Popen(["wtype", cleaned])
+                    subprocess.Popen(["wtype", cleaned], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
                     typed = True
-                tag = "VOXA TYPED" if typed else "VOXA COPIED (CTRL+V)"
-                set_hud_card(cleaned, active=True, thinking=False, status=tag, duration_ms=6500)
+                tag = "VOXA TYPED" if typed else "COPIED · CTRL+V"
+                set_hud_card(cleaned, active=True, thinking=False, status=tag, duration_ms=7500)
             elif mode == "command":
                 clip = subprocess.getoutput("wl-paste")
                 rewritten = (
@@ -986,10 +1042,10 @@ def toggle_linux_voice_recording(mode: str = "dictate") -> None:
                         {"role": "user", "content": f"Text:\n{clip}\n\nInstruction: {raw}"},
                     ]).choices[0].message.content or clip
                 ).strip()
-                subprocess.run(["wl-copy"], input=rewritten.encode("utf-8"))
+                copy_to_wayland_clipboard(rewritten)
                 if shutil.which("wtype"):
-                    subprocess.Popen(["wtype", rewritten])
-                set_hud_card(rewritten[:180], active=True, thinking=False, status="VOXA EDITED", duration_ms=7000)
+                    subprocess.Popen(["wtype", rewritten], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                set_hud_card(rewritten[:180], active=True, thinking=False, status="VOXA EDITED", duration_ms=7500)
             else:
                 ask_jarvis(raw)
         except Exception as e:
@@ -1057,9 +1113,9 @@ def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) ->
                     {"role": "user", "content": raw},
                 ]).choices[0].message.content
             )
-            subprocess.run(["wl-copy"], input=cleaned.encode("utf-8"))
+            copy_to_wayland_clipboard(cleaned)
             if shutil.which("wtype"):
-                subprocess.Popen(["wtype", cleaned])
+                subprocess.Popen(["wtype", cleaned], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             set_hud_card(f"Voxa Typed/Copied: {cleaned}", active=True, thinking=False, status="✍ VOXA", duration_ms=6000)
         else:
             ask_jarvis(raw)

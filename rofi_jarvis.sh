@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# Ensure the Quickshell Jarvis HUD overlay is running (works on both Hyprland and KDE Plasma Wayland!)
+# Ensure the Quickshell Jarvis Orb HUD is running
 if ! pgrep -x quickshell >/dev/null 2>&1 && ! pgrep -x qs >/dev/null 2>&1; then
     QSG_RENDER_LOOP=basic qs -n -p "$HOME/.config/quickshell/jarvis-hud" >/dev/null 2>&1 &
-    sleep 0.3
+    sleep 0.35
 fi
 
-# Toggle behavior: if rofi is already open, close it
+# Primary: Toggle the sleek native ChatGPT/TNSA Glowing Orb Input HUD in Quickshell!
+if command -v qs >/dev/null 2>&1; then
+    if qs ipc call jarvis toggleInput >/dev/null 2>&1; then
+        exit 0
+    fi
+fi
+
+# Fallback: Rofi only if Quickshell IPC is unavailable
 if pgrep -x rofi >/dev/null; then
     pkill -x rofi
     exit 0

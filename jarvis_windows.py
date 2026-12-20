@@ -571,7 +571,19 @@ def transcribe_wav(wav_bytes: bytes) -> str:
             except Exception:
                 continue
 
-    raise RuntimeError("No Groq or Gemini API key configured for voice transcription! Click ⚙ on the HUD to add one.")
+    # 3. Free Zero-API-Key Google Web Speech fallback via SpeechRecognition!
+    try:
+        import speech_recognition as sr
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+            audio_data = recognizer.record(source)
+        txt = recognizer.recognize_google(audio_data).strip()
+        if txt:
+            return txt
+    except Exception:
+        pass
+
+    raise RuntimeError("Voice transcription failed! Click ⚙ on the HUD to add a free Groq or Gemini key for best accuracy.")
 
 
 class JarvisWindowsApp:
@@ -715,36 +727,49 @@ class JarvisWindowsApp:
         self.inp_win = tk.Toplevel(self.root)
         self.inp_win.overrideredirect(True)
         self.inp_win.attributes("-topmost", True)
-        self.inp_win.configure(bg="#0a0f18")
+        self.inp_win.configure(bg=self._trans_key)
+        try:
+            self.inp_win.attributes("-transparentcolor", self._trans_key)
+            self.inp_win.attributes("-alpha", 0.96)
+        except Exception:
+            pass
 
-        frame = tk.Frame(
-            self.inp_win, bg="#0a0f18", highlightbackground="#00e5ff", highlightthickness=1, padx=14, pady=10
-        )
-        frame.pack(fill="both", expand=True)
+        w, h = 620, 74
+        self.inp_canvas = tk.Canvas(self.inp_win, width=w, height=h, bg=self._trans_key, highlightthickness=0)
+        self.inp_canvas.pack(fill="both", expand=True)
 
-        drag_lbl = tk.Label(
-            frame, text="◈ JARVIS", fg="#00e5ff", bg="#0a0f18", font=("Consolas", 10, "bold"), cursor="fleur"
-        )
-        drag_lbl.pack(side="left", padx=(0, 10))
-        drag_lbl.bind("<ButtonPress-1>", self._start_inp_drag)
-        drag_lbl.bind("<B1-Motion>", self._on_inp_drag)
+        # Frosted obsidian-glass capsule docked beside the Glowing Orb
+        self._draw_rounded_rect(self.inp_canvas, 34, 9, w - 4, h - 9, 28, fill="#080c16", outline="#38bdf8", width=1.4)
+        # Mini ChatGPT + TNSA Glowing Orb on left of input bar
+        ox, oy, r = 36, h // 2, 24
+        self.inp_canvas.create_oval(ox - r - 6, oy - r - 6, ox + r + 6, oy + r + 6, fill="#0b2447", outline="", stipple="gray25")
+        self.inp_canvas.create_oval(ox - r, oy - r, ox + r, oy + r, fill="#0c2d6b", outline="#bae6fd", width=1.4)
+        self.inp_canvas.create_oval(ox - 14, oy - 14, ox + 10, oy + 10, fill="#38bdf8", outline="")
+        self.inp_canvas.create_oval(ox - 6, oy - 16, ox + 14, oy + 4, fill="#818cf8", outline="")
+        self.inp_canvas.create_oval(ox - 10, oy - 14, ox + 4, oy - 2, fill="#e0f2fe", outline="")
+        self.inp_canvas.bind("<ButtonPress-1>", self._start_inp_drag)
+        self.inp_canvas.bind("<B1-Motion>", self._on_inp_drag)
 
+        inner = tk.Frame(self.inp_canvas, bg="#080c16")
         self.entry = tk.Entry(
-            frame,
-            bg="#111827",
+            inner,
+            bg="#080c16",
             fg="#f8fafc",
-            insertbackground="#00e5ff",
+            insertbackground="#38bdf8",
             relief="flat",
-            font=("Segoe UI", 11),
-            width=40,
+            font=("Segoe UI", 12),
+            width=36,
         )
-        self.entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
         self.entry.bind("<Return>", self.on_submit)
         self.entry.bind("<Escape>", lambda e: self.inp_win.withdraw())
 
-        btn_s = {"bg": "#152232", "fg": "#00e5ff", "activebackground": "#1e293b", "bd": 0, "font": ("Consolas", 9, "bold"), "padx": 9, "pady": 4, "cursor": "hand2"}
-        tk.Button(frame, text="TALK", command=self._mic_from_input, **btn_s).pack(side="left", padx=2)
-        tk.Button(frame, text="VOXA", command=self._voxa_from_input, **btn_s).pack(side="left", padx=2)
+        btn_s = {"bg": "#111b2e", "fg": "#38bdf8", "activebackground": "#1e293b", "activeforeground": "#ffffff", "bd": 0, "font": ("Consolas", 8, "bold"), "padx": 8, "pady": 4, "cursor": "hand2"}
+        tk.Button(inner, text="MIC", command=self._mic_from_input, **btn_s).pack(side="left", padx=2)
+        tk.Button(inner, text="VOXA", command=self._voxa_from_input, **btn_s).pack(side="left", padx=2)
+        tk.Button(inner, text="✕", command=self.inp_win.withdraw, **btn_s).pack(side="left", padx=2)
+
+        self.inp_canvas.create_window(74, h // 2, anchor="w", window=inner, width=w - 92)
         self.inp_win.withdraw()
 
     def _mic_from_input(self):
@@ -820,70 +845,97 @@ class JarvisWindowsApp:
         if self.hud_visible:
             c = self.hud_canvas
             c.delete("dyn")
-            self.wave_phase += 0.28
+            self.wave_phase += 0.24
 
             mode = self.wave_mode
             if mode == "IDLE" and HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy():
                 mode = "SPEAKING"
 
-            color = "#00e5ff"
+            # ChatGPT Voice Orb + TNSA Cosmic Orb palettes
             if mode == "LISTENING":
-                color = "#10b981"
-            elif mode == "SPEAKING":
-                color = "#38bdf8"
+                accent, core, cloud_a, cloud_b, halo = "#10b981", "#064e3b", "#34d399", "#22d3ee", "#065f46"
             elif mode == "THINKING":
-                color = "#f59e0b"
+                accent, core, cloud_a, cloud_b, halo = "#a855f7", "#1e1b4b", "#c084fc", "#38bdf8", "#3b0764"
+            elif mode == "SPEAKING":
+                accent, core, cloud_a, cloud_b, halo = "#38bdf8", "#0c2d6b", "#38bdf8", "#818cf8", "#0c4a6e"
+            else:
+                accent, core, cloud_a, cloud_b, halo = "#38bdf8", "#0c2d6b", "#0ea5e9", "#6366f1", "#0c4a6e"
 
             w, h = self.hud_w, self.hud_h
+            t = self.wave_phase
 
-            # 1. Rounded Glass Pill Background + Glowing Holographic Rim
-            self._draw_rounded_rect(c, 2, 2, w - 2, h - 2, 20, fill="#0a0f18", outline=color, width=1.4, tags="dyn")
-            # Subtle top holographic shimmer bar
-            sw_bar = int(w * 0.36)
-            c.create_rectangle((w - sw_bar) // 2, 3, (w + sw_bar) // 2, 5, fill=color, outline="", tags="dyn")
+            # 1. Frosted Obsidian-Glass Capsule (docked seamlessly with the Glowing Fluid Orb!)
+            self._draw_rounded_rect(c, 34, 6, w - 4, h - 6, 26, fill="#080c16", outline=accent, width=1.3, tags="dyn")
+            # Subtle top crystal specular highlight
+            sw_bar = int((w - 40) * 0.44)
+            cx_cap = 34 + (w - 38) // 2
+            c.create_rectangle(cx_cap - sw_bar // 2, 7, cx_cap + sw_bar // 2, 9, fill="#bae6fd", outline="", tags="dyn")
 
-            # 2. Left Glowing Mini Arc-Reactor Ring (pulsing outer halo + hot white core)
-            rx, ry = 32, h // 2
-            pulse = 1.5 * math.sin(self.wave_phase * 0.65)
-            c.create_oval(rx - 16 - pulse, ry - 16 - pulse, rx + 16 + pulse, ry + 16 + pulse, outline=color, width=1.2, tags="dyn")
-            c.create_oval(rx - 10, ry - 10, rx + 10, ry + 10, fill="#0e2230", outline=color, width=1.6, tags="dyn")
-            c.create_oval(rx - 4, ry - 4, rx + 4, ry + 4, fill="#ffffff", outline="", tags="dyn")
+            # 2. ChatGPT + TNSA Animated Glowing Fluid Orb (left anchor!)
+            ox, oy = 38, h // 2
+            amp_boost = (self.mic_level * 4.5) if mode == "LISTENING" else 0.0
+            breathe = 1.0 + 0.055 * math.sin(t * 0.75)
+            R = 25 * breathe + amp_boost
 
-            # 3. Top Header Row: J.A.R.V.I.S. badge + Live 13-Bar Sound Wave Equalizer
-            c.create_text(62, 18, text="J.A.R.V.I.S.", fill=color, font=("Consolas", 9, "bold"), anchor="w", tags="dyn")
+            # Ambient outer halo bloom + acoustic ripple ring
+            c.create_oval(ox - R - 7, oy - R - 7, ox + R + 7, oy + R + 7, fill=halo, outline="", stipple="gray25", tags="dyn")
+            if mode in ("LISTENING", "THINKING", "SPEAKING"):
+                rip = (t * 0.14) % 1.0
+                rr = R + rip * 11
+                c.create_oval(ox - rr, oy - rr, ox + rr, oy + rr, outline=accent, width=1.2, tags="dyn")
 
-            bar_w = 2.5
-            gap = 3
-            x0 = 148
-            mid = 18.0
-            for i in range(self.num_bars):
-                center_weight = 1.0 - abs(i - (self.num_bars - 1) / 2.0) / ((self.num_bars + 1) / 2.0)
+            # Deep luminous core sphere
+            c.create_oval(ox - R, oy - R, ox + R, oy + R, fill=core, outline="", tags="dyn")
+            # Orbiting Fluid Plasma Cloud A
+            ax = ox + math.cos(t * 0.55) * (R * 0.28)
+            ay = oy + math.sin(t * 0.75) * (R * 0.24)
+            c.create_oval(ax - R * 0.62, ay - R * 0.62, ax + R * 0.62, ay + R * 0.62, fill=cloud_a, outline="", tags="dyn")
+            # Counter-orbiting TNSA Indigo/Cyan Cloud B
+            bx = ox + math.cos(-t * 0.62 + 2.2) * (R * 0.28)
+            by = oy + math.sin(-t * 0.48 + 1.4) * (R * 0.26)
+            c.create_oval(bx - R * 0.54, by - R * 0.54, bx + R * 0.54, by + R * 0.54, fill=cloud_b, outline="", tags="dyn")
+            # ChatGPT Luminous White Vapor Plume
+            wx = ox + math.cos(t * 0.42 + 4.1) * (R * 0.22)
+            wy = oy + math.sin(t * 0.58 + 3.1) * (R * 0.22)
+            c.create_oval(wx - R * 0.40, wy - R * 0.40, wx + R * 0.40, wy + R * 0.40, fill="#e0f2fe", outline="", tags="dyn")
+            # Crystal Specular Highlight + Glass Rim
+            c.create_oval(ox - R * 0.52, oy - R * 0.58, ox - R * 0.08, oy - R * 0.18, fill="#ffffff", outline="", stipple="gray50", tags="dyn")
+            c.create_oval(ox - R, oy - R, ox + R, oy + R, outline="#bae6fd", width=1.4, tags="dyn")
+
+            # 3. Minimal Header Row: J.A.R.V.I.S. + Organic Fluid Equalizer Dots
+            c.create_text(78, 21, text="J.A.R.V.I.S.", fill=accent, font=("Consolas", 9, "bold"), anchor="w", tags="dyn")
+
+            bar_w = 2.6
+            gap = 3.2
+            x0 = 166
+            mid = 21.0
+            n_dots = 9
+            for i in range(n_dots):
+                center_weight = 1.0 - abs(i - (n_dots - 1) / 2.0) / ((n_dots + 1) / 2.0)
                 if mode == "LISTENING":
-                    amp = max(0.20, min(1.0, self.mic_level * 2.5))
-                    val = abs(math.sin(self.wave_phase * 1.4 + i * 0.7)) * amp * center_weight
+                    amp = max(0.24, min(1.0, self.mic_level * 2.5))
+                    val = abs(math.sin(t * 1.3 + i * 0.7)) * amp * center_weight
                 elif mode == "SPEAKING":
-                    val = (0.3 + 0.7 * abs(math.sin(self.wave_phase * 1.3 + i * 0.65) * math.cos(self.wave_phase * 0.5 + i * 0.3))) * center_weight
+                    val = (0.32 + 0.68 * abs(math.sin(t * 1.15 + i * 0.65) * math.cos(t * 0.45 + i * 0.3))) * center_weight
                 elif mode == "THINKING":
-                    val = (0.2 + 0.65 * (0.5 + 0.5 * math.sin(self.wave_phase * 0.9 - i * 0.55))) * center_weight
+                    val = (0.24 + 0.65 * (0.5 + 0.5 * math.sin(t * 0.9 - i * 0.55))) * center_weight
                 else:
-                    val = 0.14 + 0.10 * math.sin(self.wave_phase * 0.35 + i * 0.5)
+                    val = 0.16 + 0.10 * math.sin(t * 0.35 + i * 0.5)
 
-                bh = max(2.0, val * 15.0)
+                bh = max(2.5, val * 14.0)
                 bx = x0 + i * (bar_w + gap)
-                bar_col = "#facc15" if (mode == "SPEAKING" and bh > 10.5) else color
+                bar_col = "#ffffff" if i == n_dots // 2 else accent
                 c.create_rectangle(bx, mid - bh / 2, bx + bar_w, mid + bh / 2, fill=bar_col, outline="", tags="dyn")
 
-            # Subtle status text when controls are hidden
             if not (self.hud_hovered or self.pinned):
-                c.create_text(w - 18, 18, text=self.status_text_val, fill="#64748b", font=("Consolas", 8), anchor="e", tags="dyn")
+                c.create_text(w - 20, 21, text=self.status_text_val, fill="#94a3b8", font=("Consolas", 8, "bold"), anchor="e", tags="dyn")
 
             # 4. Crisp Spoken Subtitle Text
-            txt_col = "#94a3b8" if mode == "THINKING" else "#f8fafc"
-            c.create_text(62, 34, text=self.sub_text_val, fill=txt_col, font=("Segoe UI", 11), width=w - 82, anchor="nw", justify="left", tags="dyn")
+            txt_col = "#cbd5e1" if mode == "THINKING" else "#f8fafc"
+            c.create_text(78, 36, text=self.sub_text_val, fill=txt_col, font=("Segoe UI", 11), width=w - 98, anchor="nw", justify="left", tags="dyn")
 
-            # Keep hover controls above canvas drawings
             if self.ctrl_win_id is not None:
-                c.coords(self.ctrl_win_id, w - 14, 18)
+                c.coords(self.ctrl_win_id, w - 16, 21)
                 c.tag_raise(self.ctrl_win_id)
 
         self.root.after(40, self._draw_wave_frame)
@@ -894,9 +946,9 @@ class JarvisWindowsApp:
         else:
             sw = self.root.winfo_screenwidth()
             sh = self.root.winfo_screenheight()
-            w, h = 610, 56
+            w, h = 620, 74
             x = (sw - w) // 2
-            y = int(sh * 0.28)
+            y = int(sh * 0.26)
             self.inp_win.geometry(f"{w}x{h}+{x}+{y}")
             self.inp_win.deiconify()
             self.inp_win.lift()
