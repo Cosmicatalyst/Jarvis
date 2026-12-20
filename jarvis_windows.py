@@ -596,6 +596,7 @@ class JarvisWindowsApp:
         self.last_text = "All systems online, sir. Alt+A to type, Alt+S to talk, Alt+V for Voxa dictation."
         self.pinned = False
         self.convo_mode = bool(self.prefs.get("convo_mode", False))
+        self.clap_wake_enabled = bool(self.prefs.get("clap_wake", True))
         self.mic_device = self.prefs.get("mic_device", None)
 
         self.hide_job = None
@@ -623,6 +624,8 @@ class JarvisWindowsApp:
         self._build_hud_window()
         self._build_input_window()
         self._start_wave_loop()
+        if HAS_AUDIO:
+            threading.Thread(target=self._clap_wake_loop, daemon=True).start()
 
         if HAS_KEYBOARD:
             try:
@@ -688,6 +691,8 @@ class JarvisWindowsApp:
         self.mode_btn.pack(side="left", padx=1)
         self.convo_btn = tk.Button(self.ctrl_bar, text="CONVO" if self.convo_mode else "convo", command=self.toggle_convo_mode, **btn_style)
         self.convo_btn.pack(side="left", padx=1)
+        self.clap_btn = tk.Button(self.ctrl_bar, text="CLAP" if self.clap_wake_enabled else "clap", command=self.toggle_clap_wake, **btn_style)
+        self.clap_btn.pack(side="left", padx=1)
         tk.Button(self.ctrl_bar, text="+NEW", command=self.clear_conversation, **btn_style).pack(side="left", padx=1)
         tk.Button(self.ctrl_bar, text="COPY", command=self.copy_text, **btn_style).pack(side="left", padx=1)
         self.pin_btn = tk.Button(self.ctrl_bar, text="pin", command=self.toggle_pin, **btn_style)
@@ -1023,6 +1028,71 @@ class JarvisWindowsApp:
         self.prefs["convo_mode"] = self.convo_mode
         save_prefs(self.prefs)
         self.convo_btn.configure(text="CONVO" if self.convo_mode else "convo")
+
+    def toggle_clap_wake(self):
+        self.clap_wake_enabled = not self.clap_wake_enabled
+        self.prefs["clap_wake"] = self.clap_wake_enabled
+        save_prefs(self.prefs)
+        self.clap_btn.configure(text="CLAP" if self.clap_wake_enabled else "clap")
+        msg = "Double-clap wake enabled, sir. Clap twice anytime to summon me." if self.clap_wake_enabled else "Double-clap wake paused, sir."
+        self.show_hud(msg, status="CLAP WAKE", duration_ms=5000)
+
+    def _clap_wake_loop(self):
+        """Low-CPU background double-clap wake detector for Windows 10/11 (auto-pauses while recording/speaking)."""
+        sample_rate = 16000
+        block = 320  # 20ms
+        noise_floor = 0.008
+        in_spike = False
+        spike_start = 0.0
+        spike_peak = 0.0
+        last_clap_t = 0.0
+        cooldown_until = 0.0
+
+        while True:
+            if not self.clap_wake_enabled or self.is_recording:
+                time.sleep(0.35)
+                continue
+            try:
+                with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block, device=self.mic_device) as stream:
+                    while self.clap_wake_enabled and not self.is_recording:
+                        data, _ = stream.read(block)
+                        now = time.monotonic()
+                        speaking_now = HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy()
+                        if speaking_now or now < cooldown_until:
+                            in_spike = False
+                            continue
+                        mono = data[:, 0]
+                        rms = float(np.sqrt(np.mean(mono * mono)))
+                        diff = np.diff(mono)
+                        snap = float(np.sqrt(np.mean(diff * diff))) / (rms + 1e-6)
+                        trig = max(0.065, noise_floor * 4.5)
+
+                        if not in_spike:
+                            if rms > trig and snap > 0.32:
+                                in_spike = True
+                                spike_start = now
+                                spike_peak = rms
+                            else:
+                                noise_floor = noise_floor * 0.96 + min(rms, 0.05) * 0.04
+                        else:
+                            if rms > spike_peak:
+                                spike_peak = rms
+                            dur = now - spike_start
+                            if rms < max(noise_floor * 2.2, spike_peak * 0.42):
+                                in_spike = False
+                                if 0.015 <= dur <= 0.19:
+                                    dt = now - last_clap_t
+                                    if 0.14 <= dt <= 0.85:
+                                        last_clap_t = 0.0
+                                        cooldown_until = now + 4.5
+                                        self.root.after(0, lambda: self.toggle_voice_capture("ASK"))
+                                        break
+                                    else:
+                                        last_clap_t = now
+                            elif dur > 0.22:
+                                in_spike = False
+            except Exception:
+                time.sleep(1.5)
 
     def clear_conversation(self):
         self.history.clear()

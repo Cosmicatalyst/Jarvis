@@ -1084,6 +1084,116 @@ def toggle_linux_voice_recording(mode: str = "dictate") -> None:
     set_hud_card(hint, active=True, listening=True, status="LISTENING", duration_ms=120000)
 
 
+def listen_auto_linux() -> None:
+    """
+    Hands-free auto-silence-stop voice capture (used by Clap-to-Wake!).
+    Streams 16kHz raw PCM from PipeWire, waits for speech, auto-stops after 1.35s silence,
+    and sends straight to ask_jarvis(). If you stay silent, opens the Orb input bar!
+    """
+    import array, math, wave
+
+    wav_path = Path(tempfile.gettempdir()) / "jarvis_auto_voice.wav"
+    lock_file = Path(tempfile.gettempdir()) / "jarvis_listening.lock"
+    try:
+        lock_file.write_text(str(os.getpid()))
+    except Exception:
+        pass
+
+    set_hud_card(
+        "Yes, sir? Listening...",
+        active=True,
+        listening=True,
+        status="CLAP WAKE · LISTENING",
+        duration_ms=25000,
+    )
+
+    sample_rate = 16000
+    chunk_samples = 480  # 30ms frames
+    chunk_bytes = chunk_samples * 2
+    cmd = (
+        ["pw-record", "--raw", "--latency=30ms", "--format=s16", "--rate=16000", "--channels=1", "-"]
+        if shutil.which("pw-record")
+        else ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"]
+    )
+    proc = None
+    pcm_frames: list[bytes] = []
+    started_speaking = False
+    silence_chunks = 0
+    noise_floor = 250.0
+    t0 = time.time()
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(chunk_bytes)
+            if not buf or len(buf) < chunk_bytes:
+                break
+            samples = array.array("h")
+            samples.frombytes(buf)
+            rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+            elapsed = time.time() - t0
+
+            # Ignore the first 0.28s so the wake chime/clap echo doesn't trigger speech start
+            if elapsed < 0.28:
+                continue
+
+            pcm_frames.append(buf)
+            if not started_speaking:
+                noise_floor = noise_floor * 0.90 + rms * 0.10
+                if rms > max(520.0, noise_floor * 2.4):
+                    started_speaking = True
+                    silence_chunks = 0
+                elif elapsed >= 4.8:
+                    break
+            else:
+                if rms < max(380.0, noise_floor * 1.6):
+                    silence_chunks += 1
+                    if silence_chunks >= 45:  # ~1.35s of silence
+                        break
+                else:
+                    silence_chunks = 0
+                if elapsed >= 20.0:
+                    break
+    finally:
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            lock_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if not started_speaking or not pcm_frames:
+        # User clapped without speaking -> pop open the sleek Glowing Orb Input Bar!
+        set_hud_card("", active=False)
+        if shutil.which("qs"):
+            subprocess.Popen(["qs", "ipc", "call", "jarvis", "openInput"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"".join(pcm_frames))
+
+    set_hud_card("Processing your voice...", active=True, thinking=True, status="TRANSCRIBING")
+    try:
+        raw = transcribe_linux_audio(wav_path)
+        if not raw:
+            set_hud_card("I did not catch that, sir.", active=True, thinking=False, status="IDLE", duration_ms=4000)
+            return
+        ask_jarvis(raw)
+    except Exception as e:
+        set_hud_card(f"Voice error, sir: {e}", active=True, thinking=False, status="ERROR", duration_ms=7000)
+
+
 def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) -> None:
     wav_path = Path(tempfile.gettempdir()) / "jarvis_linux_mic.wav"
     set_hud_card(
@@ -1210,6 +1320,12 @@ def try_instant_local_shortcut(prompt: str) -> str | None:
         return run_tool("fix_clipboard")
     if q in {"text mode", "silent mode", "mute voice", "voice mode", "toggle voice"}:
         return toggle_voice_mode()
+    if q in {"enable clap", "clap on", "start clap wake", "turn on clap"}:
+        subprocess.Popen([sys.executable, str(BASE_DIR / "clap_wake.py"), "--start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "Double-clap wake detector enabled, sir. Clap twice anytime to summon me."
+    if q in {"disable clap", "clap off", "stop clap wake", "turn off clap"}:
+        subprocess.Popen([sys.executable, str(BASE_DIR / "clap_wake.py"), "--stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "Double-clap wake detector paused, sir."
 
     m = re.search(r"\b(?:weather|wether|temperature|forecast)\s+(?:in|at|for)\s+([a-zA-Z\s,]+)$", q)
     if m:
@@ -1272,6 +1388,9 @@ def ask_jarvis(prompt: str) -> None:
         return
     if low == "--listen-toggle":
         toggle_linux_voice_recording("ask")
+        return
+    if low == "--listen-auto":
+        listen_auto_linux()
         return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)
