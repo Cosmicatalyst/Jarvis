@@ -30,6 +30,8 @@ load_dotenv(ENV_FILE)
 API_KEY = os.getenv("TNSA_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/v1").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
 GMAIL_APP_PASS = os.getenv("GMAIL_APP_PASS", "").replace(" ", "").strip()
 MODEL_NAME = os.getenv("TNSA_MODEL", "NGen-4.5-Vayu").strip()
@@ -41,9 +43,12 @@ JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
 
 SUBTITLE_FILE = Path.home() / ".cache" / "43pr" / "jarvis-subtitle.json"
 HISTORY_FILE = Path.home() / ".cache" / "43pr" / "jarvis-history.json"
+MEMORY_FILE = BASE_DIR / "jarvis_memory.json"
 NOTES_FILE = BASE_DIR / "jarvis_notes.txt"
 SPEECH_MP3 = Path(tempfile.gettempdir()) / "jarvis_speech.mp3"
 LAST_TEXT_FILE = Path(tempfile.gettempdir()) / "jarvis_last_text.txt"
+VOXA_PID_FILE = Path(tempfile.gettempdir()) / "jarvis_voxa.pid"
+VOXA_WAV_FILE = Path(tempfile.gettempdir()) / "jarvis_voxa_rec.wav"
 
 LINUX_APPS = {
     "brave": ("brave", "brave"),
@@ -101,6 +106,49 @@ def append_history(user_prompt: str, assistant_reply: str) -> None:
     hist.append({"role": "user", "content": user_prompt})
     hist.append({"role": "assistant", "content": assistant_reply})
     save_history(hist)
+
+
+def load_memories() -> list[str]:
+    try:
+        if MEMORY_FILE.exists():
+            data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x) for x in data[-30:]]
+    except Exception:
+        pass
+    return []
+
+
+def add_memory(fact: str) -> None:
+    mems = load_memories()
+    if fact not in mems:
+        mems.append(fact)
+        MEMORY_FILE.write_text(json.dumps(mems[-30:], indent=2), encoding="utf-8")
+
+
+def build_system_prompt() -> str:
+    mems = load_memories()
+    if not mems:
+        return SYSTEM_PROMPT
+    facts = "; ".join(mems[-15:])
+    return SYSTEM_PROMPT + f"\nLong-term facts you remember about the user: {facts}."
+
+
+def safe_eval_math(expr: str) -> str | None:
+    import math as _m
+    cleaned = expr.lower().strip()
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)", r"(\1/100.0)*\2", cleaned)
+    cleaned = cleaned.replace("^", "**").replace("x", "*")
+    if not re.match(r"^[0-9\s+\-*/().sqrtpinlogabs,]+$", cleaned):
+        return None
+    try:
+        val = eval(cleaned, {"__builtins__": {}}, {"sqrt": _m.sqrt, "pi": _m.pi, "abs": abs, "sin": _m.sin, "cos": _m.cos, "log": _m.log10})
+        if isinstance(val, (int, float)):
+            nice = int(val) if float(val).is_integer() else round(float(val), 4)
+            return f"That equals {nice}, sir."
+    except Exception:
+        pass
+    return None
 
 VOICE_PRESETS = {
     "ryan": ("en-GB-RyanNeural", "OG Iron Man Jarvis - Crisp British (Male)"),
@@ -163,8 +211,20 @@ backup_client = OpenAI(
 )
 
 
+ollama_client = (
+    OpenAI(base_url=OLLAMA_URL, api_key="ollama", timeout=5.0, max_retries=0)
+    if OLLAMA_MODEL
+    else None
+)
+
+
 def _get_provider_candidates(tools_list: list[dict] | None = None):
     candidates = []
+    if ollama_client and OLLAMA_MODEL:
+        kw = {"model": OLLAMA_MODEL}
+        if tools_list:
+            kw["tools"] = tools_list
+        candidates.append((ollama_client, kw))
     if groq_client:
         kw = {"model": "llama-3.3-70b-versatile"}
         if tools_list:
@@ -867,6 +927,107 @@ def transcribe_linux_audio(wav_path: Path) -> str:
     raise RuntimeError("Configure GROQ_API_KEY or GEMINI_API_KEY in ~/jarvis/.env for voice transcription!")
 
 
+def toggle_linux_voice_recording(mode: str = "dictate") -> None:
+    """
+    Push-to-Start / Press-Again-to-Stop Voxa Dictation & Voice Talk on Arch Linux!
+    mode: 'dictate' (Voxa clean & type/copy), 'command' (Voxa edit clipboard), 'ask' (Voice Talk to Jarvis)
+    """
+    import signal
+
+    # If already recording -> STOP recording, transcribe, and dispatch!
+    if VOXA_PID_FILE.exists():
+        try:
+            pid = int(VOXA_PID_FILE.read_text().strip())
+            os.kill(pid, signal.SIGINT)
+        except Exception:
+            pass
+        try:
+            VOXA_PID_FILE.unlink()
+        except Exception:
+            pass
+        time.sleep(0.22)
+
+        if not VOXA_WAV_FILE.exists() or VOXA_WAV_FILE.stat().st_size < 1000:
+            set_hud_card("Recording was too short, sir.", active=True, thinking=False, status="VOXA", duration_ms=3500)
+            return
+
+        set_hud_card("Transcribing via Whisper...", active=True, thinking=True, status="TRANSCRIBING")
+        try:
+            raw = transcribe_linux_audio(VOXA_WAV_FILE)
+            if not raw:
+                set_hud_card("I did not catch any speech, sir.", active=True, thinking=False, status="IDLE", duration_ms=4000)
+                return
+
+            if mode == "dictate":
+                cleaned = clean_jarvis_text(
+                    call_llm([
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are Voxa / Wispr Flow dictation cleaner. Remove filler words (um, uh, like), fix punctuation, "
+                                "and apply backtrack corrections (e.g. '2, actually 3' -> '3'). Output ONLY the clean text."
+                            ),
+                        },
+                        {"role": "user", "content": raw},
+                    ]).choices[0].message.content
+                )
+                subprocess.run(["wl-copy"], input=cleaned.encode("utf-8"))
+                typed = False
+                if shutil.which("wtype"):
+                    subprocess.Popen(["wtype", cleaned])
+                    typed = True
+                tag = "VOXA TYPED" if typed else "VOXA COPIED (CTRL+V)"
+                set_hud_card(cleaned, active=True, thinking=False, status=tag, duration_ms=6500)
+            elif mode == "command":
+                clip = subprocess.getoutput("wl-paste")
+                rewritten = (
+                    call_llm([
+                        {"role": "system", "content": "Apply the user's voice editing instruction to the clipboard text. Output ONLY the final rewritten text."},
+                        {"role": "user", "content": f"Text:\n{clip}\n\nInstruction: {raw}"},
+                    ]).choices[0].message.content or clip
+                ).strip()
+                subprocess.run(["wl-copy"], input=rewritten.encode("utf-8"))
+                if shutil.which("wtype"):
+                    subprocess.Popen(["wtype", rewritten])
+                set_hud_card(rewritten[:180], active=True, thinking=False, status="VOXA EDITED", duration_ms=7000)
+            else:
+                ask_jarvis(raw)
+        except Exception as e:
+            set_hud_card(f"Voice error, sir: {e}", active=True, thinking=False, status="ERROR", duration_ms=8000)
+        return
+
+    # Otherwise -> START recording now!
+    try:
+        if VOXA_WAV_FILE.exists():
+            VOXA_WAV_FILE.unlink()
+    except Exception:
+        pass
+
+    if shutil.which("pw-record"):
+        proc = subprocess.Popen(
+            ["pw-record", "--rate=16000", "--channels=1", str(VOXA_WAV_FILE)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif shutil.which("arecord"):
+        proc = subprocess.Popen(
+            ["arecord", "-f", "S16_LE", "-r", "16000", "-c", "1", str(VOXA_WAV_FILE)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        set_hud_card("No PipeWire/ALSA recorder found, sir.", active=True, thinking=False, status="ERROR", duration_ms=5000)
+        return
+
+    VOXA_PID_FILE.write_text(str(proc.pid))
+    hint = {
+        "dictate": "Voxa recording... speak freely, press Super+Alt+V again to insert!",
+        "command": "Voxa Command Mode... speak edit instruction, press Super+Alt+Shift+V to apply!",
+        "ask": "Listening to you, sir... press Super+Ctrl+A again when finished!",
+    }.get(mode, "Listening...")
+    set_hud_card(hint, active=True, listening=True, status="LISTENING", duration_ms=120000)
+
+
 def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) -> None:
     wav_path = Path(tempfile.gettempdir()) / "jarvis_linux_mic.wav"
     set_hud_card(
@@ -930,6 +1091,28 @@ def try_instant_local_shortcut(prompt: str) -> str | None:
     if q in {"lock pc", "lock screen", "lock"}:
         subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return "Locking workstation, sir."
+    if q in {"what do you remember", "my memories", "show memory", "list memories"}:
+        mems = load_memories()
+        if not mems:
+            return "I have no long-term memories stored yet, sir. Say 'remember that ...' anytime."
+        return "Here is what I remember, sir: " + "; ".join(mems[-6:])
+    if q in {"forget memories", "clear memories", "wipe memory"}:
+        if MEMORY_FILE.exists():
+            MEMORY_FILE.unlink()
+        return "Long-term memory bank cleared, sir."
+
+    m_rem = re.match(r"^remember\s+(?:that\s+)?(.+)$", q)
+    if m_rem:
+        fact = prompt[prompt.lower().find(m_rem.group(1)):].strip()
+        add_memory(fact)
+        return f"Noted permanently in long-term memory, sir: {fact}"
+
+    m_calc = re.match(r"^(?:calculate|calc|compute|what is)\s+([0-9\s+\-*/().%^a-z]+)$", q)
+    if m_calc:
+        res_math = safe_eval_math(m_calc.group(1))
+        if res_math:
+            return res_math
+
     if q in {"show notes", "my notes", "read notes"}:
         if not NOTES_FILE.exists():
             return "You have no saved notes yet, sir."
@@ -1025,6 +1208,15 @@ def ask_jarvis(prompt: str) -> None:
     if low == "--listen":
         record_and_transcribe_linux(dictate_mode=False)
         return
+    if low == "--voxa-toggle":
+        toggle_linux_voice_recording("dictate")
+        return
+    if low == "--voxa-command":
+        toggle_linux_voice_recording("command")
+        return
+    if low == "--listen-toggle":
+        toggle_linux_voice_recording("ask")
+        return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)
         return
@@ -1052,7 +1244,7 @@ def ask_jarvis(prompt: str) -> None:
 
     try:
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": build_system_prompt()},
             *load_history()[-12:],
             {"role": "user", "content": prompt},
         ]

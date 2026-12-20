@@ -16,16 +16,11 @@ Scope {
     property bool listening: false
     property bool copied: false
     property double lastTs: -1
+    property color accentCol: root.listening ? "#10b981" : (root.thinking ? "#f59e0b" : "#00e5ff")
 
-    // Free drag coordinates (starts centered at top once screen width is known)
+    // Free drag coordinates (-1 means centered at top)
     property real cardX: -1
     property real cardY: 18
-
-    function accentColor() {
-        if (root.listening) return "#10b981"
-        if (root.thinking) return "#f59e0b"
-        return "#00e5ff"
-    }
 
     function dismissCard() {
         root.pinned = false
@@ -114,10 +109,12 @@ Scope {
         }
     }
 
-    component MiniIconBtn: Rectangle {
+    // Isolated inline component (100% ComponentBehavior: Bound safe!)
+    component HudBtn: Rectangle {
         id: btn
         property string label: ""
         property bool activeState: false
+        property color accentColor: "#00e5ff"
         signal clicked()
         width: Math.max(22, btnTxt.implicitWidth + 10)
         height: 20
@@ -126,13 +123,13 @@ Scope {
             ? Qt.rgba(0, 0.9, 1, 0.22)
             : (btnArea.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.05))
         border.width: 1
-        border.color: activeState ? root.accentColor() : Qt.rgba(1, 1, 1, 0.10)
+        border.color: activeState ? btn.accentColor : Qt.rgba(1, 1, 1, 0.12)
 
         Text {
             id: btnTxt
             anchors.centerIn: parent
             text: btn.label
-            color: btn.activeState ? root.accentColor() : "#e2e8f0"
+            color: btn.activeState ? btn.accentColor : "#e2e8f0"
             font.family: Theme.fontFamily
             font.pixelSize: 9
             font.bold: true
@@ -150,7 +147,7 @@ Scope {
         id: win
 
         // Full-screen transparent overlay with strict input mask = ONLY the HUD card!
-        // Rest of screen stays 100% click-through while letting you drag Jarvis anywhere!
+        // Rest of screen is 100% click-through while letting you drag Jarvis anywhere!
         visible: card.opacity > 0.01 && root.subtitleText !== ""
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
@@ -166,46 +163,45 @@ Scope {
             id: canvas
             anchors.fill: parent
 
-            // Outer soft glow shadow halo + sleek frosted glass Dynamic Island pill
             Rectangle {
                 id: card
                 x: root.cardX < 0 ? Math.round((canvas.width - width) / 2) : Math.max(10, Math.min(canvas.width - width - 10, root.cardX))
                 y: Math.max(10, Math.min(canvas.height - height - 10, root.cardY))
-                width: Math.min(620, Math.max(380, subLabel.implicitWidth + 78))
+                width: Math.min(620, Math.max(390, subLabel.implicitWidth + 82))
                 height: Math.max(66, subLabel.implicitHeight + 48)
                 radius: 20
                 color: Qt.rgba(0.035, 0.05, 0.08, 0.92)
                 border.width: 1.2
-                border.color: Qt.rgba(0, 0.88, 1, root.showing ? 0.55 : 0.0)
+                border.color: root.accentCol
 
                 // Smooth glassmorphic Fade-In / Fade-Out & Subtle Scale!
                 opacity: root.showing ? 1.0 : 0.0
                 scale: root.showing ? 1.0 : 0.94
                 Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
                 Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-                Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                Behavior on height { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
-                // Subtle top holographic shimmer bar
+                // Top holographic shimmer bar
                 Rectangle {
                     anchors.top: parent.top
                     anchors.topMargin: 1
                     anchors.horizontalCenter: parent.horizontalCenter
-                    width: parent.width * 0.42
+                    width: parent.width * 0.40
                     height: 2
                     radius: 1
-                    color: root.accentColor()
+                    color: root.accentCol
                     opacity: 0.85
 
                     SequentialAnimation on opacity {
                         running: root.showing
                         loops: Animation.Infinite
-                        NumberAnimation { to: 0.25; duration: 750; easing.type: Easing.InOutSine }
-                        NumberAnimation { to: 0.95; duration: 750; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 0.22; duration: 750; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 0.96; duration: 750; easing.type: Easing.InOutSine }
                     }
                 }
 
-                // Drag anywhere on the card to move it freely! Double-click to re-center!
+                // Drag anywhere on the HUD pill to move it! Double-click to snap back to top-center!
                 MouseArea {
                     id: dragArea
                     anchors.fill: parent
@@ -241,7 +237,6 @@ Scope {
                     anchors.leftMargin: 14
                     anchors.verticalCenter: parent.verticalCenter
 
-                    // Outer pulse ring
                     Rectangle {
                         anchors.centerIn: parent
                         width: 34
@@ -249,8 +244,8 @@ Scope {
                         radius: 17
                         color: "transparent"
                         border.width: 1.5
-                        border.color: root.accentColor()
-                        opacity: 0.45
+                        border.color: root.accentCol
+                        opacity: 0.48
 
                         SequentialAnimation on scale {
                             running: root.showing
@@ -260,7 +255,6 @@ Scope {
                         }
                     }
 
-                    // Middle segmented core ring
                     Rectangle {
                         anchors.centerIn: parent
                         width: 22
@@ -268,10 +262,9 @@ Scope {
                         radius: 11
                         color: Qt.rgba(0, 0.85, 1, 0.14)
                         border.width: 1.5
-                        border.color: root.accentColor()
+                        border.color: root.accentCol
                     }
 
-                    // Inner hot core
                     Rectangle {
                         anchors.centerIn: parent
                         width: 8
@@ -281,7 +274,7 @@ Scope {
                     }
                 }
 
-                // Top Row: Minimal J.A.R.V.I.S. badge + Live 11-bar Sound Wave + Hover-Reveal Controls!
+                // Header Row: Minimal J.A.R.V.I.S. badge + 11-Bar Sound Wave + Hover-Reveal Controls!
                 Item {
                     id: topBar
                     anchors.top: parent.top
@@ -299,7 +292,7 @@ Scope {
 
                         Text {
                             text: "J.A.R.V.I.S."
-                            color: root.accentColor()
+                            color: root.accentCol
                             font.family: Theme.fontFamily
                             font.pixelSize: 10
                             font.bold: true
@@ -307,7 +300,6 @@ Scope {
                             anchors.verticalCenter: parent.verticalCenter
                         }
 
-                        // Sleek 11-bar reactive Sound-Wave Equalizer
                         Row {
                             spacing: 2
                             height: 16
@@ -320,7 +312,7 @@ Scope {
                                     width: 2.2
                                     radius: 1.1
                                     anchors.verticalCenter: parent.verticalCenter
-                                    color: (index % 3 === 0 && !root.listening && !root.thinking) ? "#facc15" : root.accentColor()
+                                    color: (index % 3 === 0 && !root.listening && !root.thinking) ? "#facc15" : root.accentCol
                                     height: 3
 
                                     SequentialAnimation on height {
@@ -352,7 +344,6 @@ Scope {
                         }
                     }
 
-                    // Hover-Reveal Minimalist Controls (clean & hidden until hovered!)
                     Row {
                         id: controlsRow
                         property bool showControls: dragArea.containsMouse || hoverWatcher.containsMouse || root.pinned
@@ -362,8 +353,9 @@ Scope {
                         opacity: showControls ? 1.0 : 0.0
                         Behavior on opacity { NumberAnimation { duration: 160 } }
 
-                        MiniIconBtn {
+                        HudBtn {
                             label: "↻"
+                            accentColor: root.accentCol
                             visible: !root.thinking
                             onClicked: {
                                 Quickshell.execDetached([
@@ -374,9 +366,10 @@ Scope {
                                 hideTimer.restart()
                             }
                         }
-                        MiniIconBtn {
+                        HudBtn {
                             label: root.voiceEnabled ? "VOL" : "MUTE"
                             activeState: root.voiceEnabled
+                            accentColor: root.accentCol
                             onClicked: {
                                 root.voiceEnabled = !root.voiceEnabled
                                 Quickshell.execDetached([
@@ -387,8 +380,9 @@ Scope {
                                 hideTimer.restart()
                             }
                         }
-                        MiniIconBtn {
+                        HudBtn {
                             label: "+NEW"
+                            accentColor: root.accentCol
                             onClicked: {
                                 Quickshell.execDetached([
                                     Quickshell.env("HOME") + "/jarvis/venv/bin/python",
@@ -398,9 +392,10 @@ Scope {
                                 hideTimer.restart()
                             }
                         }
-                        MiniIconBtn {
+                        HudBtn {
                             label: root.copied ? "✓" : "COPY"
                             activeState: root.copied
+                            accentColor: root.accentCol
                             visible: !root.thinking
                             onClicked: {
                                 Quickshell.execDetached(["wl-copy", root.subtitleText])
@@ -408,13 +403,15 @@ Scope {
                                 copiedTimer.restart()
                             }
                         }
-                        MiniIconBtn {
+                        HudBtn {
                             label: root.pinned ? "PIN" : "pin"
                             activeState: root.pinned
+                            accentColor: root.accentCol
                             onClicked: root.pinned = !root.pinned
                         }
-                        MiniIconBtn {
+                        HudBtn {
                             label: "✕"
+                            accentColor: root.accentCol
                             onClicked: {
                                 root.dismissCard()
                                 Quickshell.execDetached(["pkill", "-f", "mpv.*jarvis_speech"])

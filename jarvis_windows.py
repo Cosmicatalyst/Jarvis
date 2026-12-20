@@ -84,6 +84,7 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 PREFS_FILE = BASE_DIR / "jarvis_prefs.json"
 HISTORY_FILE = BASE_DIR / "jarvis_history.json"
+MEMORY_FILE = BASE_DIR / "jarvis_memory.json"
 NOTES_FILE = BASE_DIR / "jarvis_notes.txt"
 SPEECH_MP3 = Path(tempfile.gettempdir()) / "jarvis_win_speech.mp3"
 
@@ -92,6 +93,8 @@ load_dotenv(ENV_FILE)
 API_KEY = os.getenv("TNSA_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/v1").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
 GMAIL_APP_PASS = os.getenv("GMAIL_APP_PASS", "").replace(" ", "").strip()
 MODEL_NAME = os.getenv("TNSA_MODEL", "NGen-4.5-Vayu").strip()
@@ -179,11 +182,17 @@ WEB_SHORTCUTS = {
 tnsa_client = None
 gemini_client = None
 groq_client = None
+ollama_client = None
 backup_client = OpenAI(base_url="https://text.pollinations.ai/openai", api_key="free", timeout=7.5, max_retries=0)
 
 
 def rebuild_api_clients():
-    global tnsa_client, gemini_client, groq_client
+    global tnsa_client, gemini_client, groq_client, ollama_client
+    ollama_client = (
+        OpenAI(base_url=OLLAMA_URL, api_key="ollama", timeout=5.0, max_retries=0)
+        if OLLAMA_MODEL
+        else None
+    )
     tnsa_client = OpenAI(
         base_url="https://api.tnsaai.com/v1",
         api_key=API_KEY or "none",
@@ -357,6 +366,11 @@ tools = [
 
 def _get_provider_candidates(tools_list=None):
     candidates = []
+    if ollama_client and OLLAMA_MODEL:
+        kw = {"model": OLLAMA_MODEL}
+        if tools_list:
+            kw["tools"] = tools_list
+        candidates.append((ollama_client, kw))
     if groq_client:
         kw = {"model": "llama-3.3-70b-versatile"}
         if tools_list:
@@ -456,6 +470,47 @@ def save_history(history: list[dict]):
         HISTORY_FILE.write_text(json.dumps(history[-16:], indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def load_memories() -> list[str]:
+    try:
+        if MEMORY_FILE.exists():
+            data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x) for x in data[-30:]]
+    except Exception:
+        pass
+    return []
+
+
+def add_memory(fact: str):
+    mems = load_memories()
+    if fact not in mems:
+        mems.append(fact)
+        MEMORY_FILE.write_text(json.dumps(mems[-30:], indent=2), encoding="utf-8")
+
+
+def build_system_prompt() -> str:
+    mems = load_memories()
+    if not mems:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT + "\nLong-term facts you remember about the user: " + "; ".join(mems[-15:]) + "."
+
+
+def safe_eval_math(expr: str) -> str | None:
+    cleaned = expr.lower().strip()
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)", r"(\1/100.0)*\2", cleaned)
+    cleaned = cleaned.replace("^", "**").replace("x", "*")
+    if not re.match(r"^[0-9\s+\-*/().sqrtpinlogabs,]+$", cleaned):
+        return None
+    try:
+        val = eval(cleaned, {"__builtins__": {}}, {"sqrt": math.sqrt, "pi": math.pi, "abs": abs, "sin": math.sin, "cos": math.cos, "log": math.log10})
+        if isinstance(val, (int, float)):
+            nice = int(val) if float(val).is_integer() else round(float(val), 4)
+            return f"That equals {nice}, sir."
+    except Exception:
+        pass
+    return None
 
 
 def wav_bytes_from_pcm(chunks: list, sample_rate: int = 16000) -> bytes:
@@ -1457,6 +1512,28 @@ class JarvisWindowsApp:
             return self.run_windows_action("minimize_all")
         if q in {"take screenshot", "screenshot", "save screenshot"}:
             return self.run_windows_action("screenshot")
+        if q in {"what do you remember", "my memories", "show memory", "list memories"}:
+            mems = load_memories()
+            if not mems:
+                return "I have no long-term memories stored yet, sir. Say 'remember that ...' anytime."
+            return "Here is what I remember, sir: " + "; ".join(mems[-6:])
+        if q in {"forget memories", "clear memories", "wipe memory"}:
+            if MEMORY_FILE.exists():
+                MEMORY_FILE.unlink()
+            return "Long-term memory bank cleared, sir."
+
+        m_rem = re.match(r"^remember\s+(?:that\s+)?(.+)$", q)
+        if m_rem:
+            fact = prompt[prompt.lower().find(m_rem.group(1)):].strip()
+            add_memory(fact)
+            return f"Noted permanently in long-term memory, sir: {fact}"
+
+        m_calc = re.match(r"^(?:calculate|calc|compute|what is)\s+([0-9\s+\-*/().%^a-z]+)$", q)
+        if m_calc:
+            res_math = safe_eval_math(m_calc.group(1))
+            if res_math:
+                return res_math
+
         if q in {"show notes", "my notes", "read notes", "list notes"}:
             return self.handle_quick_note("list")
         if q in {"clear notes", "delete notes"}:
@@ -1549,7 +1626,7 @@ class JarvisWindowsApp:
                     "previous", "track", "search", "web", "google", "news", "price", "latest", "browser",
                 )
             )
-            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-12:] + [{"role": "user", "content": prompt}]
+            messages = [{"role": "system", "content": build_system_prompt()}] + self.history[-12:] + [{"role": "user", "content": prompt}]
             ans, tool_calls = self.stream_llm(messages, tools_list=tools if needs_tools else None)
             if tool_calls:
                 for call in tool_calls:
