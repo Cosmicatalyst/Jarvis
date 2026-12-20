@@ -1,12 +1,14 @@
-import shutil
 #!/home/cosmic/jarvis/venv/bin/python
 import asyncio
 import base64
+import difflib
 import email
 import imaplib
 import json
 import os
 import re
+import shlex
+import shutil
 import smtplib
 import subprocess
 import sys
@@ -30,6 +32,21 @@ load_dotenv(ENV_FILE)
 API_KEY = os.getenv("TNSA_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+# Auto-route accidentally swapped keys (AIza.../AQ.... -> Gemini, gsk_... -> Groq)
+for _k in [k.strip().strip('"').strip("'") for k in (API_KEY, GEMINI_API_KEY, GROQ_API_KEY) if k and k != "put_your_tnsa_api_key_here"]:
+    if _k.startswith(("AIza", "AQ.")) and not GEMINI_API_KEY.startswith(("AIza", "AQ.")):
+        GEMINI_API_KEY = _k
+        if API_KEY == _k:
+            API_KEY = ""
+        if GROQ_API_KEY == _k:
+            GROQ_API_KEY = ""
+    elif _k.startswith("gsk_") and not GROQ_API_KEY.startswith("gsk_"):
+        GROQ_API_KEY = _k
+        if API_KEY == _k:
+            API_KEY = ""
+        if GEMINI_API_KEY == _k:
+            GEMINI_API_KEY = ""
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/v1").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
@@ -226,15 +243,16 @@ def _get_provider_candidates(tools_list: list[dict] | None = None):
             kw["tools"] = tools_list
         candidates.append((ollama_client, kw))
     if groq_client:
-        kw = {"model": "llama-3.3-70b-versatile"}
-        if tools_list:
-            kw["tools"] = tools_list
-        candidates.append((groq_client, kw))
+        for gq in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+            kw = {"model": gq}
+            if tools_list:
+                candidates.append((groq_client, dict(kw, tools=tools_list)))
+            candidates.append((groq_client, kw))
     if gemini_client:
-        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        for gmodel in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
             kw = {"model": gmodel}
             if tools_list:
-                kw["tools"] = tools_list
+                candidates.append((gemini_client, dict(kw, tools=tools_list)))
             candidates.append((gemini_client, kw))
     if API_KEY and API_KEY != "put_your_tnsa_api_key_here":
         kw = {"model": MODEL_NAME}
@@ -870,6 +888,11 @@ def run_tool(action: str) -> str | None:
         subprocess.run(["playerctl", "previous"])
         return "Returned to the previous track, sir."
     elif action == "toggle_theme":
+        if is_kde_plasma() and shutil.which("plasma-apply-colorscheme"):
+            cur = subprocess.getoutput("kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null").strip().lower()
+            target_scheme = "BreezeLight" if "dark" in cur else "BreezeDark"
+            subprocess.Popen(["plasma-apply-colorscheme", target_scheme], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return f"Switched KDE Plasma to {target_scheme}, sir."
         subprocess.Popen(["python3", f"{home}/.config/43pr/bin/theme.py", "toggle"])
         return "Toggled your desktop theme, sir."
     elif action == "toggle_bar":
@@ -886,18 +909,152 @@ def run_tool(action: str) -> str | None:
     return "Done, sir."
 
 
+def is_kde_plasma() -> bool:
+    de = (os.environ.get("XDG_CURRENT_DESKTOP", "") + " " + os.environ.get("DESKTOP_SESSION", "")).lower()
+    return "kde" in de or "plasma" in de
+
+
+def call_quickshell_ipc(target: str, fn: str, *args: str) -> bool:
+    """Calls Quickshell IPC seamlessly on both Hyprland (43pr) and KDE Plasma (jarvis-hud)."""
+    if not shutil.which("qs"):
+        return False
+    base_cmd = ["qs", "ipc", "call", target, fn, *args]
+    res = subprocess.run(base_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0:
+        return True
+    kde_dir = str(Path.home() / ".config" / "quickshell" / "jarvis-hud")
+    res2 = subprocess.run(["qs", "ipc", "-p", kde_dir, "call", target, fn, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res2.returncode == 0
+
+
+def is_mic_muted() -> bool:
+    out = subprocess.getoutput("wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null")
+    return "MUTED" in out.upper()
+
+
+def toggle_mic_mute() -> str:
+    subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    muted = is_mic_muted()
+    call_quickshell_ipc("mic", "state", "true" if muted else "false")
+    write_telemetry_snapshot()
+    return "Microphone muted, sir. Standing by silently." if muted else "Microphone unmuted, sir. Audio inputs online."
+
+
+def write_telemetry_snapshot() -> dict:
+    """Writes lightweight live system telemetry JSON for the Fullscreen Mark VII HUD (Hyprland & KDE Plasma)."""
+    telem_path = Path(tempfile.gettempdir()) / "jarvis_telemetry.json"
+    try:
+        # CPU % via /proc/loadavg + cores
+        load1 = float(Path("/proc/loadavg").read_text().split()[0])
+        cores = os.cpu_count() or 1
+        cpu_pct = min(100, int(round((load1 / cores) * 100)))
+    except Exception:
+        cpu_pct = 0
+    try:
+        meminfo = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            meminfo[k.strip()] = int(v.strip().split()[0])
+        tot_gb = meminfo.get("MemTotal", 1) / (1024 * 1024)
+        avail_gb = meminfo.get("MemAvailable", 0) / (1024 * 1024)
+        used_gb = max(0.0, tot_gb - avail_gb)
+        ram_pct = int(round((used_gb / max(0.1, tot_gb)) * 100))
+    except Exception:
+        tot_gb, used_gb, ram_pct = 16.0, 0.0, 0
+    try:
+        du = shutil.disk_usage("/")
+        disk_pct = int(round((du.used / max(1, du.total)) * 100))
+    except Exception:
+        disk_pct = 0
+    cap = subprocess.getoutput("cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1").strip()
+    bstat = subprocess.getoutput("cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -n1").strip()
+    bat_str = f"{cap}% {bstat[:3].upper()}" if cap else "AC POWER"
+    try:
+        up_sec = int(float(Path("/proc/uptime").read_text().split()[0]))
+        up_str = f"{up_sec // 3600:02d}h {(up_sec % 3600) // 60:02d}m"
+    except Exception:
+        up_str = "--"
+    clap_on = (Path(tempfile.gettempdir()) / "jarvis_clap_wake.pid").exists()
+    data = {
+        "cpu": cpu_pct,
+        "ramPct": ram_pct,
+        "ramUsed": round(used_gb, 1),
+        "ramTot": round(tot_gb, 1),
+        "diskPct": disk_pct,
+        "bat": bat_str,
+        "uptime": up_str,
+        "de": "KDE PLASMA" if is_kde_plasma() else "HYPRLAND",
+        "micMuted": is_mic_muted(),
+        "clapOn": clap_on,
+        "ts": int(time.time() * 1000),
+    }
+    try:
+        telem_path.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+    return data
+
+
+def _scan_desktop_apps() -> dict[str, list[str]]:
+    """Scans .desktop files on Arch Linux (Hyprland + KDE Plasma) for fuzzy app launching."""
+    apps: dict[str, list[str]] = {}
+    dirs = [Path("/usr/share/applications"), Path.home() / ".local" / "share" / "applications"]
+    for d in dirs:
+        if not d.exists():
+            continue
+        for f in d.glob("*.desktop"):
+            try:
+                name, exec_cmd, nodisplay = "", "", False
+                for line in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("NoDisplay=true"):
+                        nodisplay = True
+                    elif line.startswith("Name=") and not name:
+                        name = line.split("=", 1)[1].strip()
+                    elif line.startswith("Exec=") and not exec_cmd:
+                        exec_cmd = line.split("=", 1)[1].strip()
+                if nodisplay or not name or not exec_cmd:
+                    continue
+                # Strip desktop field codes (%u, %U, %f, %F, etc.)
+                cleaned = re.sub(r"%[a-zA-Z]", "", exec_cmd).strip()
+                parts = shlex.split(cleaned)
+                if parts:
+                    apps[name.lower()] = parts
+                    apps[f.stem.lower()] = parts
+            except Exception:
+                continue
+    return apps
+
+
 def open_linux_app(target: str) -> str:
     t = target.lower().strip().rstrip("?.!")
     if t.startswith("http://") or t.startswith("https://"):
-        subprocess.Popen(["xdg-open", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["xdg-open", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return f"Opening {t}, sir."
     if t in WEB_SHORTCUTS:
-        subprocess.Popen(["xdg-open", WEB_SHORTCUTS[t]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["xdg-open", WEB_SHORTCUTS[t]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return f"Opening {t.title()}, sir."
-    cmd = LINUX_APPS[t][0] if t in LINUX_APPS else t
-    if shutil.which(cmd):
-        subprocess.Popen([cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if t in LINUX_APPS and shutil.which(LINUX_APPS[t][0]):
+        subprocess.Popen([LINUX_APPS[t][0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return f"Launching {target.title()}, sir."
+    if shutil.which(t):
+        subprocess.Popen([t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return f"Launching {target.title()}, sir."
+    # Fuzzy match across LINUX_APPS + installed .desktop applications (KDE & Hyprland!)
+    desktop_apps = _scan_desktop_apps()
+    all_keys = list(LINUX_APPS.keys()) + list(desktop_apps.keys())
+    matches = difflib.get_close_matches(t, all_keys, n=1, cutoff=0.58)
+    if not matches:
+        substr = [k for k in desktop_apps.keys() if t in k]
+        if substr:
+            matches = [min(substr, key=len)]
+    if matches:
+        best = matches[0]
+        if best in LINUX_APPS and shutil.which(LINUX_APPS[best][0]):
+            subprocess.Popen([LINUX_APPS[best][0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return f"Launching {best.title()}, sir."
+        if best in desktop_apps:
+            subprocess.Popen(desktop_apps[best], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return f"Launching {best.title()}, sir."
     return f"I could not find {target} installed on this system, sir."
 
 
@@ -955,7 +1112,7 @@ def transcribe_linux_audio(wav_path: Path) -> str:
                 ]
             }]
         }).encode("utf-8")
-        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        for gmodel in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
                 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
@@ -1257,8 +1414,16 @@ def try_instant_local_shortcut(prompt: str) -> str | None:
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return "Toggled audio mute, sir."
     if q in {"lock pc", "lock screen", "lock"}:
-        subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if is_kde_plasma() or not shutil.which("hyprlock"):
+            subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return "Locking workstation, sir."
+    if q in {"mute mic", "unmute mic", "toggle mic", "mic mute", "mic off", "mic on"}:
+        return toggle_mic_mute()
+    if q in {"fullscreen", "fullscreen hud", "iron man mode", "mark 7", "mark vii", "expand hud", "collapse hud"}:
+        call_quickshell_ipc("jarvis", "toggleFullscreen")
+        return "Toggling Mark Seven holographic interface, sir."
     if q in {"what do you remember", "my memories", "show memory", "list memories"}:
         mems = load_memories()
         if not mems:
@@ -1393,6 +1558,17 @@ def ask_jarvis(prompt: str) -> None:
         return
     if low == "--listen-auto":
         listen_auto_linux()
+        return
+    if low == "--toggle-mic":
+        msg = toggle_mic_mute()
+        set_hud_card(msg, active=True, thinking=False, status="MIC MUTED" if is_mic_muted() else "MIC LIVE", duration_ms=5000)
+        return
+    if low == "--toggle-fullscreen":
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "toggleFullscreen")
+        return
+    if low == "--telemetry":
+        write_telemetry_snapshot()
         return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)

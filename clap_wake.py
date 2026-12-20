@@ -110,9 +110,13 @@ def start_daemon_bg() -> None:
 
 
 def is_audio_busy() -> bool:
-    """Pause clap detection while Jarvis is speaking or Voxa/Jarvis is actively recording."""
+    """Pause clap detection while mic is muted, Jarvis is speaking, or Voxa/Jarvis is actively recording."""
     for p in VOXA_PID_FILES:
         if p.exists():
+            return True
+    if shutil.which("wpctl"):
+        vol = subprocess.getoutput("wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null")
+        if "MUTED" in vol.upper():
             return True
     res = subprocess.run(["pgrep", "-f", "mpv.*jarvis_speech"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return res.returncode == 0
