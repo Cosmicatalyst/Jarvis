@@ -1188,11 +1188,12 @@ def listen_auto_linux() -> None:
     try:
         raw = transcribe_linux_audio(wav_path)
         if not raw:
-            set_hud_card("I did not catch that, sir.", active=True, thinking=False, status="IDLE", duration_ms=4000)
+            set_hud_card("", active=False)
             return
         ask_jarvis(raw)
-    except Exception as e:
-        set_hud_card(f"Voice error, sir: {e}", active=True, thinking=False, status="ERROR", duration_ms=7000)
+    except Exception:
+        # Unintelligible background noise after wake -> quietly dismiss instead of flashing an error!
+        set_hud_card("", active=False)
 
 
 def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) -> None:

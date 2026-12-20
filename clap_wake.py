@@ -153,10 +153,11 @@ def run_daemon() -> None:
     chunk_samples = 320  # 20ms frame
     chunk_bytes = chunk_samples * 2
 
-    # Base threshold adjusted by sensitivity (tuned to ignore keyboard typing/clicks & only catch real loud claps!)
-    base_min_rms = max(2800.0, 5200.0 / max(0.4, SENSITIVITY))
-    min_peak_amp = max(6500, int(11500 / max(0.4, SENSITIVITY)))
-    ratio_thresh = max(4.5, 6.8 / max(0.5, SENSITIVITY))
+    # Calibrated specifically to laptop mic AGC (floor ~150, speech ~1600, crisp clap peak ~6000-14000)
+    base_min_rms = max(1400.0, 2300.0 / max(0.4, SENSITIVITY))
+    min_peak_amp = max(3800, int(5800 / max(0.4, SENSITIVITY)))
+    ratio_thresh = max(3.5, 5.0 / max(0.5, SENSITIVITY))
+    log_path = Path(tempfile.gettempdir()) / "jarvis_clap.log"
 
     while True:
         cmd = (
@@ -178,10 +179,12 @@ def run_daemon() -> None:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             assert proc.stdout is not None
 
-            noise_floor = 260.0
+            noise_floor = 200.0
+            recent_rms = [200.0, 200.0, 200.0, 200.0]  # last 80ms before spike
             in_spike = False
             spike_start = 0.0
-            spike_peak = 0.0
+            spike_peak_rms = 0.0
+            spike_peak_amp = 0
             spike_snap_ok = False
             last_clap_time = 0.0
             cooldown_until = 0.0
@@ -206,7 +209,6 @@ def run_daemon() -> None:
                 samples.frombytes(buf)
                 n = len(samples)
 
-                # RMS energy + peak amplitude + high-frequency first-difference snap energy
                 sum_sq = 0
                 diff_sq = 0
                 peak_amp = 0
@@ -222,36 +224,48 @@ def run_daemon() -> None:
 
                 rms = math.sqrt(sum_sq / n)
                 snap_ratio = math.sqrt(diff_sq / n) / (rms + 1.0)
-                trigger_level = max(base_min_rms, noise_floor * ratio_thresh)
+                pre_avg = sum(recent_rms) / len(recent_rms)
+                trigger_level = max(base_min_rms, noise_floor * ratio_thresh, pre_avg * 3.8)
 
                 if not in_spike:
-                    if rms > trigger_level and peak_amp >= min_peak_amp and snap_ratio > 0.36:
+                    # True clap jumps sharply out of quiet/ambient air (rejects continuous talking!)
+                    if rms > trigger_level and peak_amp >= min_peak_amp and snap_ratio > 0.30:
                         in_spike = True
                         spike_start = now
-                        spike_peak = rms
+                        spike_peak_rms = rms
+                        spike_peak_amp = peak_amp
                         spike_snap_ok = True
                     else:
-                        # Smooth adaptive ambient noise floor
-                        noise_floor = noise_floor * 0.96 + min(rms, 1800.0) * 0.04
+                        noise_floor = noise_floor * 0.96 + min(rms, 1200.0) * 0.04
+                        recent_rms.pop(0)
+                        recent_rms.append(rms)
                 else:
-                    if rms > spike_peak:
-                        spike_peak = rms
+                    if rms > spike_peak_rms:
+                        spike_peak_rms = rms
+                    if peak_amp > spike_peak_amp:
+                        spike_peak_amp = peak_amp
                     elapsed_spike = now - spike_start
-                    # A crisp clap drops back down quickly (< 190ms)
-                    if rms < max(noise_floor * 2.2, spike_peak * 0.42):
+                    # Crisp clap decays quickly (< 160ms)
+                    if rms < max(noise_floor * 2.5, spike_peak_rms * 0.44):
                         in_spike = False
-                        if spike_snap_ok and 0.015 <= elapsed_spike <= 0.19:
+                        if spike_snap_ok and 0.015 <= elapsed_spike <= 0.165:
                             dt = now - last_clap_time
+                            try:
+                                with open(log_path, "a", encoding="utf-8") as lf:
+                                    lf.write(f"[{time.strftime('%H:%M:%S')}] clap rms={spike_peak_rms:.0f} peak={spike_peak_amp} dur={elapsed_spike*1000:.0f}ms dt={dt:.2f}s\n")
+                            except Exception:
+                                pass
                             if 0.14 <= dt <= 0.85:
-                                # DOUBLE CLAP CONFIRMED!
                                 last_clap_time = 0.0
                                 cooldown_until = now + 4.5
                                 trigger_wake()
                             else:
                                 last_clap_time = now
-                    elif elapsed_spike > 0.22:
-                        # Sustained loud sound (voice/music) -> reject as non-clap!
+                        recent_rms = [rms] * 4
+                    elif elapsed_spike > 0.18:
+                        # Sustained voice/music -> reject!
                         in_spike = False
+                        recent_rms = [rms] * 4
         except Exception:
             pass
         finally:
