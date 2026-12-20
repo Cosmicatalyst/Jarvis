@@ -569,121 +569,116 @@ class JarvisWindowsApp:
         self.root.after(220, lambda: self.show_hud(self.last_text, status="READY · ALT+A / S / V"))
 
     # =========================================================================
-    # UI BUILDERS: Draggable Glassmorphic HUD + Sound Wave + Input Bar + Settings
+    # UI BUILDERS: Sleek Rounded Iron Man Pill HUD + Arc Reactor + Hover Controls
     # =========================================================================
+    def _draw_rounded_rect(self, canvas, x1, y1, x2, y2, r, **kwargs):
+        pts = [
+            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+        ]
+        return canvas.create_polygon(pts, smooth=True, **kwargs)
+
     def _build_hud_window(self):
         self.hud = tk.Toplevel(self.root)
         self.hud.overrideredirect(True)
         self.hud.attributes("-topmost", True)
+        self._trans_key = "#010203"
+        self.hud.configure(bg=self._trans_key)
         try:
+            self.hud.attributes("-transparentcolor", self._trans_key)
             self.hud.attributes("-alpha", 0.0)
         except Exception:
             pass
-        self.hud.configure(bg="#090d14")
 
-        self.hud_frame = tk.Frame(
-            self.hud, bg="#090d14", highlightbackground="#00d2ff", highlightthickness=1, padx=14, pady=9
+        self.hud_w = 560
+        self.hud_h = 84
+        self.hud_hovered = False
+
+        # Main rounded glass pill canvas
+        self.hud_canvas = tk.Canvas(
+            self.hud, width=self.hud_w, height=self.hud_h,
+            bg=self._trans_key, highlightthickness=0, cursor="fleur"
         )
-        self.hud_frame.pack(fill="both", expand=True)
+        self.hud_canvas.pack(fill="both", expand=True)
 
-        # Draggable Header Bar
-        self.header = tk.Frame(self.hud_frame, bg="#090d14", cursor="fleur")
-        self.header.pack(fill="x")
-        self.header.bind("<ButtonPress-1>", self._start_hud_drag)
-        self.header.bind("<B1-Motion>", self._on_hud_drag)
-        self.header.bind("<ButtonRelease-1>", self._end_hud_drag)
+        # Drag anywhere on the HUD pill! Double-click to re-center!
+        self.hud_canvas.bind("<ButtonPress-1>", self._start_hud_drag)
+        self.hud_canvas.bind("<B1-Motion>", self._on_hud_drag)
+        self.hud_canvas.bind("<ButtonRelease-1>", self._end_hud_drag)
+        self.hud_canvas.bind("<Double-Button-1>", lambda e: self.reset_hud_position())
+        self.hud.bind("<Enter>", lambda e: self._set_hud_hover(True))
+        self.hud.bind("<Leave>", self._check_hud_leave)
 
-        title_lbl = tk.Label(
-            self.header, text="⚡ J.A.R.V.I.S.", fg="#00d2ff", bg="#090d14", font=("Consolas", 10, "bold"), cursor="fleur"
-        )
-        title_lbl.pack(side="left")
-        title_lbl.bind("<ButtonPress-1>", self._start_hud_drag)
-        title_lbl.bind("<B1-Motion>", self._on_hud_drag)
-        title_lbl.bind("<ButtonRelease-1>", self._end_hud_drag)
-
-        # Live 13-Bar Animated Sound-Wave Equalizer Canvas!
-        self.wave_canvas = tk.Canvas(
-            self.header, width=82, height=20, bg="#090d14", highlightthickness=0, cursor="fleur"
-        )
-        self.wave_canvas.pack(side="left", padx=(8, 4))
-        self.wave_canvas.bind("<ButtonPress-1>", self._start_hud_drag)
-        self.wave_canvas.bind("<B1-Motion>", self._on_hud_drag)
-        self.wave_canvas.bind("<ButtonRelease-1>", self._end_hud_drag)
-
-        self.status_lbl = tk.Label(
-            self.header, text="READY", fg="#94a3b8", bg="#131a24", font=("Consolas", 8), padx=6, pady=1, cursor="fleur"
-        )
-        self.status_lbl.pack(side="left", padx=4)
-        self.status_lbl.bind("<ButtonPress-1>", self._start_hud_drag)
-        self.status_lbl.bind("<B1-Motion>", self._on_hud_drag)
-        self.status_lbl.bind("<ButtonRelease-1>", self._end_hud_drag)
-
+        # Clean minimalist hover-reveal button bar (placed cleanly in top-right of pill!)
+        self.ctrl_bar = tk.Frame(self.hud_canvas, bg="#0a0f18")
         btn_style = {
-            "bg": "#141b26", "fg": "#e2e8f0", "activebackground": "#1e293b", "activeforeground": "#00d2ff",
-            "bd": 0, "font": ("Segoe UI", 8, "bold"), "padx": 6, "pady": 2, "cursor": "hand2"
+            "bg": "#121a28", "fg": "#cbd5e1", "activebackground": "#1e293b", "activeforeground": "#00e5ff",
+            "bd": 0, "font": ("Consolas", 8, "bold"), "padx": 5, "pady": 1, "cursor": "hand2"
         }
+        tk.Button(self.ctrl_bar, text="↻", command=self.replay_audio, **btn_style).pack(side="left", padx=1)
+        self.mode_btn = tk.Button(self.ctrl_bar, text="VOL" if JARVIS_VOICE_ENABLED else "MUTE", command=self.toggle_voice, **btn_style)
+        self.mode_btn.pack(side="left", padx=1)
+        self.convo_btn = tk.Button(self.ctrl_bar, text="CONVO" if self.convo_mode else "convo", command=self.toggle_convo_mode, **btn_style)
+        self.convo_btn.pack(side="left", padx=1)
+        tk.Button(self.ctrl_bar, text="+NEW", command=self.clear_conversation, **btn_style).pack(side="left", padx=1)
+        tk.Button(self.ctrl_bar, text="COPY", command=self.copy_text, **btn_style).pack(side="left", padx=1)
+        self.pin_btn = tk.Button(self.ctrl_bar, text="pin", command=self.toggle_pin, **btn_style)
+        self.pin_btn.pack(side="left", padx=1)
+        tk.Button(self.ctrl_bar, text="⚙", command=self.open_settings_dialog, **btn_style).pack(side="left", padx=1)
+        tk.Button(self.ctrl_bar, text="✕", command=self.hide_hud, **btn_style).pack(side="left", padx=1)
 
-        tk.Button(self.header, text="✕", command=self.hide_hud, **btn_style).pack(side="right", padx=2)
-        tk.Button(self.header, text="⚙", command=self.open_settings_dialog, **btn_style).pack(side="right", padx=2)
-        tk.Button(self.header, text="↺", command=self.reset_hud_position, **btn_style).pack(side="right", padx=2)
-        self.pin_btn = tk.Button(self.header, text="📌", command=self.toggle_pin, **btn_style)
-        self.pin_btn.pack(side="right", padx=2)
-        tk.Button(self.header, text="+New", command=self.clear_conversation, **btn_style).pack(side="right", padx=2)
-        self.convo_btn = tk.Button(
-            self.header,
-            text="💬Convo:ON" if self.convo_mode else "💬Convo",
-            command=self.toggle_convo_mode,
-            **btn_style,
-        )
-        self.convo_btn.pack(side="right", padx=2)
-        self.mode_btn = tk.Button(
-            self.header,
-            text="🎙️ON" if JARVIS_VOICE_ENABLED else "🔇OFF",
-            command=self.toggle_voice,
-            **btn_style,
-        )
-        self.mode_btn.pack(side="right", padx=2)
-        tk.Button(self.header, text="📋", command=self.copy_text, **btn_style).pack(side="right", padx=2)
-        tk.Button(self.header, text="🔊", command=self.replay_audio, **btn_style).pack(side="right", padx=2)
-
-        tk.Frame(self.hud_frame, bg="#1e293b", height=1).pack(fill="x", pady=6)
-
-        self.sub_lbl = tk.Label(
-            self.hud_frame,
-            text="",
-            fg="#f8fafc",
-            bg="#090d14",
-            font=("Segoe UI", 11),
-            wraplength=630,
-            justify="left",
-            anchor="w",
-        )
-        self.sub_lbl.pack(fill="x")
+        self.sub_text_val = ""
+        self.status_text_val = "ONLINE"
+        self.ctrl_win_id = None
         self.hud.withdraw()
+
+    def _set_hud_hover(self, hovering: bool):
+        self.hud_hovered = hovering
+        if self.hud_visible:
+            if hovering or self.pinned:
+                if self.ctrl_win_id is None:
+                    self.ctrl_win_id = self.hud_canvas.create_window(
+                        self.hud_w - 14, 18, anchor="e", window=self.ctrl_bar
+                    )
+            else:
+                if self.ctrl_win_id is not None:
+                    self.hud_canvas.delete(self.ctrl_win_id)
+                    self.ctrl_win_id = None
+
+    def _check_hud_leave(self, _event):
+        # Only hide hover controls when cursor truly leaves the HUD bounding box
+        try:
+            px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
+            hx, hy = self.hud.winfo_x(), self.hud.winfo_y()
+            if not (hx <= px <= hx + self.hud_w and hy <= py <= hy + self.hud_h):
+                self._set_hud_hover(False)
+        except Exception:
+            pass
 
     def _build_input_window(self):
         self.inp_win = tk.Toplevel(self.root)
         self.inp_win.overrideredirect(True)
         self.inp_win.attributes("-topmost", True)
-        self.inp_win.configure(bg="#090d14")
+        self.inp_win.configure(bg="#0a0f18")
 
         frame = tk.Frame(
-            self.inp_win, bg="#090d14", highlightbackground="#00d2ff", highlightthickness=1, padx=12, pady=10
+            self.inp_win, bg="#0a0f18", highlightbackground="#00e5ff", highlightthickness=1, padx=14, pady=10
         )
         frame.pack(fill="both", expand=True)
 
         drag_lbl = tk.Label(
-            frame, text="⚡ Jarvis", fg="#00d2ff", bg="#090d14", font=("Consolas", 11, "bold"), cursor="fleur"
+            frame, text="◈ JARVIS", fg="#00e5ff", bg="#0a0f18", font=("Consolas", 10, "bold"), cursor="fleur"
         )
-        drag_lbl.pack(side="left", padx=(0, 8))
+        drag_lbl.pack(side="left", padx=(0, 10))
         drag_lbl.bind("<ButtonPress-1>", self._start_inp_drag)
         drag_lbl.bind("<B1-Motion>", self._on_inp_drag)
 
         self.entry = tk.Entry(
             frame,
-            bg="#141b26",
-            fg="#ffffff",
-            insertbackground="#00d2ff",
+            bg="#111827",
+            fg="#f8fafc",
+            insertbackground="#00e5ff",
             relief="flat",
             font=("Segoe UI", 11),
             width=40,
@@ -692,9 +687,9 @@ class JarvisWindowsApp:
         self.entry.bind("<Return>", self.on_submit)
         self.entry.bind("<Escape>", lambda e: self.inp_win.withdraw())
 
-        btn_s = {"bg": "#162130", "fg": "#00d2ff", "bd": 0, "font": ("Segoe UI", 9, "bold"), "padx": 8, "pady": 4, "cursor": "hand2"}
-        tk.Button(frame, text="🎙️ Talk", command=self._mic_from_input, **btn_s).pack(side="left", padx=2)
-        tk.Button(frame, text="✍ Voxa", command=self._voxa_from_input, **btn_s).pack(side="left", padx=2)
+        btn_s = {"bg": "#152232", "fg": "#00e5ff", "activebackground": "#1e293b", "bd": 0, "font": ("Consolas", 9, "bold"), "padx": 9, "pady": 4, "cursor": "hand2"}
+        tk.Button(frame, text="TALK", command=self._mic_from_input, **btn_s).pack(side="left", padx=2)
+        tk.Button(frame, text="VOXA", command=self._voxa_from_input, **btn_s).pack(side="left", padx=2)
         self.inp_win.withdraw()
 
     def _mic_from_input(self):
@@ -727,8 +722,7 @@ class JarvisWindowsApp:
         self.prefs.pop("hud_y", None)
         save_prefs(self.prefs)
         sw = self.root.winfo_screenwidth()
-        w = max(540, min(700, self.hud.winfo_reqwidth()))
-        self.hud.geometry(f"+{(sw - w) // 2}+14")
+        self.hud.geometry(f"+{(sw - self.hud_w) // 2}+18")
 
     def _start_inp_drag(self, event):
         self._inp_drag_ox = event.x_root - self.inp_win.winfo_x()
@@ -769,16 +763,15 @@ class JarvisWindowsApp:
 
     def _draw_wave_frame(self):
         if self.hud_visible:
-            c = self.wave_canvas
-            c.delete("all")
+            c = self.hud_canvas
+            c.delete("dyn")
             self.wave_phase += 0.28
 
-            # Auto-detect active TTS playback for SPEAKING waveform
             mode = self.wave_mode
             if mode == "IDLE" and HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy():
                 mode = "SPEAKING"
 
-            color = "#00d2ff"
+            color = "#00e5ff"
             if mode == "LISTENING":
                 color = "#10b981"
             elif mode == "SPEAKING":
@@ -786,22 +779,32 @@ class JarvisWindowsApp:
             elif mode == "THINKING":
                 color = "#f59e0b"
 
-            # Accent border tracks live state!
-            try:
-                self.hud_frame.configure(highlightbackground=color)
-            except Exception:
-                pass
+            w, h = self.hud_w, self.hud_h
 
-            w, h = 82, 20
-            mid = h / 2.0
-            bar_w = 3
+            # 1. Rounded Glass Pill Background + Glowing Holographic Rim
+            self._draw_rounded_rect(c, 2, 2, w - 2, h - 2, 20, fill="#0a0f18", outline=color, width=1.4, tags="dyn")
+            # Subtle top holographic shimmer bar
+            sw_bar = int(w * 0.36)
+            c.create_rectangle((w - sw_bar) // 2, 3, (w + sw_bar) // 2, 5, fill=color, outline="", tags="dyn")
+
+            # 2. Left Glowing Mini Arc-Reactor Ring (pulsing outer halo + hot white core)
+            rx, ry = 32, h // 2
+            pulse = 1.5 * math.sin(self.wave_phase * 0.65)
+            c.create_oval(rx - 16 - pulse, ry - 16 - pulse, rx + 16 + pulse, ry + 16 + pulse, outline=color, width=1.2, tags="dyn")
+            c.create_oval(rx - 10, ry - 10, rx + 10, ry + 10, fill="#0e2230", outline=color, width=1.6, tags="dyn")
+            c.create_oval(rx - 4, ry - 4, rx + 4, ry + 4, fill="#ffffff", outline="", tags="dyn")
+
+            # 3. Top Header Row: J.A.R.V.I.S. badge + Live 13-Bar Sound Wave Equalizer
+            c.create_text(62, 18, text="J.A.R.V.I.S.", fill=color, font=("Consolas", 9, "bold"), anchor="w", tags="dyn")
+
+            bar_w = 2.5
             gap = 3
-            x0 = 4
-
+            x0 = 148
+            mid = 18.0
             for i in range(self.num_bars):
                 center_weight = 1.0 - abs(i - (self.num_bars - 1) / 2.0) / ((self.num_bars + 1) / 2.0)
                 if mode == "LISTENING":
-                    amp = max(0.18, min(1.0, self.mic_level * 2.4))
+                    amp = max(0.20, min(1.0, self.mic_level * 2.5))
                     val = abs(math.sin(self.wave_phase * 1.4 + i * 0.7)) * amp * center_weight
                 elif mode == "SPEAKING":
                     val = (0.3 + 0.7 * abs(math.sin(self.wave_phase * 1.3 + i * 0.65) * math.cos(self.wave_phase * 0.5 + i * 0.3))) * center_weight
@@ -810,10 +813,23 @@ class JarvisWindowsApp:
                 else:
                     val = 0.14 + 0.10 * math.sin(self.wave_phase * 0.35 + i * 0.5)
 
-                bh = max(2.0, val * (h - 3))
-                x = x0 + i * (bar_w + gap)
-                bar_col = "#facc15" if (mode == "SPEAKING" and bh > 12) else color
-                c.create_rectangle(x, mid - bh / 2, x + bar_w, mid + bh / 2, fill=bar_col, outline="")
+                bh = max(2.0, val * 15.0)
+                bx = x0 + i * (bar_w + gap)
+                bar_col = "#facc15" if (mode == "SPEAKING" and bh > 10.5) else color
+                c.create_rectangle(bx, mid - bh / 2, bx + bar_w, mid + bh / 2, fill=bar_col, outline="", tags="dyn")
+
+            # Subtle status text when controls are hidden
+            if not (self.hud_hovered or self.pinned):
+                c.create_text(w - 18, 18, text=self.status_text_val, fill="#64748b", font=("Consolas", 8), anchor="e", tags="dyn")
+
+            # 4. Crisp Spoken Subtitle Text
+            txt_col = "#94a3b8" if mode == "THINKING" else "#f8fafc"
+            c.create_text(62, 34, text=self.sub_text_val, fill=txt_col, font=("Segoe UI", 11), width=w - 82, anchor="nw", justify="left", tags="dyn")
+
+            # Keep hover controls above canvas drawings
+            if self.ctrl_win_id is not None:
+                c.coords(self.ctrl_win_id, w - 14, 18)
+                c.tag_raise(self.ctrl_win_id)
 
         self.root.after(40, self._draw_wave_frame)
 
@@ -841,22 +857,26 @@ class JarvisWindowsApp:
     def show_hud(self, text: str, status: str | None = None, duration_ms: int = 12000, wave_mode: str | None = None):
         if wave_mode is not None:
             self.wave_mode = wave_mode
-        self.sub_lbl.configure(text=text)
-        default_status = "VOICE + HUD" if JARVIS_VOICE_ENABLED else "TEXT ONLY"
-        self.status_lbl.configure(text=status or default_status)
-        self.hud.update_idletasks()
+        self.sub_text_val = text
+        default_status = "ONLINE" if JARVIS_VOICE_ENABLED else "SILENT"
+        self.status_text_val = status or default_status
+
+        # Dynamically size pill height cleanly to fit wrapped lines!
+        self.hud_w = 580
+        est_lines = max(1, math.ceil(len(text) / 62))
+        self.hud_h = max(72, min(220, 44 + est_lines * 21))
+        self.hud_canvas.configure(width=self.hud_w, height=self.hud_h)
+
         sw = self.root.winfo_screenwidth()
-        w = max(550, min(700, self.hud.winfo_reqwidth()))
-        h = self.hud.winfo_reqheight()
-
+        sh = self.root.winfo_screenheight()
         if "hud_x" in self.prefs and "hud_y" in self.prefs:
-            x = max(0, min(sw - w, int(self.prefs["hud_x"])))
-            y = max(0, int(self.prefs["hud_y"]))
+            x = max(8, min(sw - self.hud_w - 8, int(self.prefs["hud_x"])))
+            y = max(8, min(sh - self.hud_h - 8, int(self.prefs["hud_y"])))
         else:
-            x = (sw - w) // 2
-            y = 14
+            x = (sw - self.hud_w) // 2
+            y = 18
 
-        self.hud.geometry(f"{w}x{h}+{x}+{y}")
+        self.hud.geometry(f"{self.hud_w}x{self.hud_h}+{x}+{y}")
         if not self.hud_visible:
             self.hud_visible = True
             self.hud.deiconify()
@@ -872,7 +892,8 @@ class JarvisWindowsApp:
 
     def hide_hud(self):
         self.pinned = False
-        self.pin_btn.configure(text="📌")
+        self.pin_btn.configure(text="pin")
+        self._set_hud_hover(False)
         self.wave_mode = "IDLE"
         if HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
@@ -885,15 +906,16 @@ class JarvisWindowsApp:
 
     def toggle_pin(self):
         self.pinned = not self.pinned
-        self.pin_btn.configure(text="📍" if self.pinned else "📌")
+        self.pin_btn.configure(text="PIN" if self.pinned else "pin")
         if self.pinned and self.hide_job:
             self.root.after_cancel(self.hide_job)
+        self._set_hud_hover(self.hud_hovered or self.pinned)
 
     def toggle_convo_mode(self):
         self.convo_mode = not self.convo_mode
         self.prefs["convo_mode"] = self.convo_mode
         save_prefs(self.prefs)
-        self.convo_btn.configure(text="💬Convo:ON" if self.convo_mode else "💬Convo")
+        self.convo_btn.configure(text="CONVO" if self.convo_mode else "convo")
 
     def clear_conversation(self):
         self.history.clear()
@@ -911,7 +933,7 @@ class JarvisWindowsApp:
         global JARVIS_VOICE_ENABLED
         JARVIS_VOICE_ENABLED = not JARVIS_VOICE_ENABLED
         set_key(str(ENV_FILE), "JARVIS_VOICE_ENABLED", "1" if JARVIS_VOICE_ENABLED else "0")
-        self.mode_btn.configure(text="🎙️ON" if JARVIS_VOICE_ENABLED else "🔇OFF")
+        self.mode_btn.configure(text="VOL" if JARVIS_VOICE_ENABLED else "MUTE")
         if not JARVIS_VOICE_ENABLED and HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
 
