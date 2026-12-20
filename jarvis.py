@@ -172,21 +172,21 @@ SYSTEM_PROMPT = (
 
 EXTRA_FAST_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
 
-# Strict 5.5s connection/read timeout + 0 retries on TNSA so Cloudflare 524 outages never freeze Jarvis
+# 14s timeout + 1 retry on TNSA so brief cold starts never falsely time out
 tnsa_client = OpenAI(
     base_url="https://api.tnsaai.com/v1",
     api_key=API_KEY or "none",
     default_headers={"x-api-key": API_KEY or "none"},
-    timeout=5.5,
-    max_retries=0,
+    timeout=14.0,
+    max_retries=1,
 )
 
 gemini_client = (
     OpenAI(
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         api_key=GEMINI_API_KEY,
-        timeout=6.0,
-        max_retries=0,
+        timeout=12.0,
+        max_retries=1,
     )
     if GEMINI_API_KEY
     else None
@@ -196,8 +196,8 @@ groq_client = (
     OpenAI(
         base_url="https://api.groq.com/openai/v1",
         api_key=GROQ_API_KEY,
-        timeout=6.0,
-        max_retries=0,
+        timeout=10.0,
+        max_retries=1,
     )
     if GROQ_API_KEY
     else None
@@ -206,7 +206,7 @@ groq_client = (
 backup_client = OpenAI(
     base_url="https://text.pollinations.ai/openai",
     api_key="free",
-    timeout=6.5,
+    timeout=10.0,
     max_retries=0,
 )
 
@@ -241,9 +241,10 @@ def _get_provider_candidates(tools_list: list[dict] | None = None):
         if "4.3" in MODEL_NAME:
             kw["extra_body"] = EXTRA_FAST_BODY
         if tools_list:
-            kw["tools"] = tools_list
+            kw_tools = dict(kw, tools=tools_list)
+            candidates.append((tnsa_client, kw_tools))
         candidates.append((tnsa_client, kw))
-    candidates.append((backup_client, {"model": "openai-fast"}))
+    candidates.append((backup_client, {"model": "openai"}))
     return candidates
 
 

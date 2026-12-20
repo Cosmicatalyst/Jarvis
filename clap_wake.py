@@ -153,9 +153,10 @@ def run_daemon() -> None:
     chunk_samples = 320  # 20ms frame
     chunk_bytes = chunk_samples * 2
 
-    # Base threshold adjusted by sensitivity (higher sensitivity = lower threshold)
-    base_min_rms = max(900.0, 2200.0 / max(0.4, SENSITIVITY))
-    ratio_thresh = max(3.0, 4.6 / max(0.5, SENSITIVITY))
+    # Base threshold adjusted by sensitivity (tuned to ignore keyboard typing/clicks & only catch real loud claps!)
+    base_min_rms = max(2800.0, 5200.0 / max(0.4, SENSITIVITY))
+    min_peak_amp = max(6500, int(11500 / max(0.4, SENSITIVITY)))
+    ratio_thresh = max(4.5, 6.8 / max(0.5, SENSITIVITY))
 
     while True:
         cmd = (
@@ -205,11 +206,15 @@ def run_daemon() -> None:
                 samples.frombytes(buf)
                 n = len(samples)
 
-                # RMS energy + high-frequency first-difference snap energy
+                # RMS energy + peak amplitude + high-frequency first-difference snap energy
                 sum_sq = 0
                 diff_sq = 0
+                peak_amp = 0
                 prev = samples[0]
                 for s in samples:
+                    a = -s if s < 0 else s
+                    if a > peak_amp:
+                        peak_amp = a
                     sum_sq += s * s
                     d = s - prev
                     diff_sq += d * d
@@ -220,7 +225,7 @@ def run_daemon() -> None:
                 trigger_level = max(base_min_rms, noise_floor * ratio_thresh)
 
                 if not in_spike:
-                    if rms > trigger_level and snap_ratio > 0.32:
+                    if rms > trigger_level and peak_amp >= min_peak_amp and snap_ratio > 0.36:
                         in_spike = True
                         spike_start = now
                         spike_peak = rms
