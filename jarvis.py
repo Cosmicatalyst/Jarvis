@@ -1,3 +1,4 @@
+import shutil
 #!/home/cosmic/jarvis/venv/bin/python
 import asyncio
 import base64
@@ -39,8 +40,67 @@ JARVIS_HUD_FILTER = os.getenv("JARVIS_HUD_FILTER", "1").strip() == "1"
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
 
 SUBTITLE_FILE = Path.home() / ".cache" / "43pr" / "jarvis-subtitle.json"
+HISTORY_FILE = Path.home() / ".cache" / "43pr" / "jarvis-history.json"
+NOTES_FILE = BASE_DIR / "jarvis_notes.txt"
 SPEECH_MP3 = Path(tempfile.gettempdir()) / "jarvis_speech.mp3"
 LAST_TEXT_FILE = Path(tempfile.gettempdir()) / "jarvis_last_text.txt"
+
+LINUX_APPS = {
+    "brave": ("brave", "brave"),
+    "firefox": ("firefox", "firefox"),
+    "helium": ("helium-browser", "helium"),
+    "chrome": ("google-chrome-stable", "chrome"),
+    "discord": ("discord", "discord"),
+    "spotify": ("spotify", "spotify"),
+    "vscode": ("code", "code"),
+    "vs code": ("code", "code"),
+    "kitty": ("kitty", "kitty"),
+    "terminal": ("kitty", "kitty"),
+    "files": ("dolphin", "dolphin"),
+    "dolphin": ("dolphin", "dolphin"),
+    "kdenlive": ("kdenlive", "kdenlive"),
+    "obs": ("obs", "obs"),
+    "steam": ("steam", "steam"),
+    "prism": ("prismlauncher", "prismlauncher"),
+    "minecraft": ("prismlauncher", "java"),
+}
+
+WEB_SHORTCUTS = {
+    "youtube": "https://www.youtube.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "groq": "https://console.groq.com/keys",
+    "reddit": "https://www.reddit.com",
+    "google": "https://www.google.com",
+}
+
+
+def load_history() -> list[dict]:
+    try:
+        if HISTORY_FILE.exists():
+            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data[-16:]
+    except Exception:
+        pass
+    return []
+
+
+def save_history(history: list[dict]) -> None:
+    try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        HISTORY_FILE.write_text(json.dumps(history[-16:], indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def append_history(user_prompt: str, assistant_reply: str) -> None:
+    hist = load_history()
+    hist.append({"role": "user", "content": user_prompt})
+    hist.append({"role": "assistant", "content": assistant_reply})
+    save_history(hist)
 
 VOICE_PRESETS = {
     "ryan": ("en-GB-RyanNeural", "OG Iron Man Jarvis - Crisp British (Male)"),
@@ -111,10 +171,11 @@ def _get_provider_candidates(tools_list: list[dict] | None = None):
             kw["tools"] = tools_list
         candidates.append((groq_client, kw))
     if gemini_client:
-        kw = {"model": "gemini-2.5-flash"}
-        if tools_list:
-            kw["tools"] = tools_list
-        candidates.append((gemini_client, kw))
+        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            kw = {"model": gmodel}
+            if tools_list:
+                kw["tools"] = tools_list
+            candidates.append((gemini_client, kw))
     if API_KEY and API_KEY != "put_your_tnsa_api_key_here":
         kw = {"model": MODEL_NAME}
         if "4.3" in MODEL_NAME:
@@ -385,18 +446,20 @@ def set_hud_card(
     thinking: bool = False,
     status: str | None = None,
     duration_ms: int = 12000,
+    listening: bool = False,
 ) -> None:
     try:
         SUBTITLE_FILE.parent.mkdir(parents=True, exist_ok=True)
         default_status = (
-            "ANALYZING..."
-            if thinking
-            else ("VOICE + HUD" if JARVIS_VOICE_ENABLED else "TEXT ONLY")
+            "LISTENING..."
+            if listening
+            else ("ANALYZING..." if thinking else ("VOICE + HUD" if JARVIS_VOICE_ENABLED else "TEXT ONLY"))
         )
         payload = {
             "text": text,
             "active": active,
             "thinking": thinking,
+            "listening": listening,
             "voiceEnabled": JARVIS_VOICE_ENABLED,
             "status": status or default_status,
             "durationMs": duration_ms,
@@ -521,7 +584,7 @@ def analyze_screen(question: str, select_region: bool = False) -> None:
                 return
             subprocess.run(["grim", "-g", geom, str(shot_path)], check=True)
         else:
-            subprocess.run(["grim", str(shot_path)], check=True)
+            subprocess.run(["grim", str(shot_path)], check=False) if shutil.which("grim") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else subprocess.run(["spectacle", "-b", "-n", "-o", str(shot_path)], check=True)
 
         set_hud_card("Inspecting your screen now, sir...", active=True, thinking=True, status="VISION SCANNING...")
         b64_img = base64.b64encode(shot_path.read_bytes()).decode("utf-8")
@@ -744,11 +807,154 @@ def run_tool(action: str) -> str | None:
     return "Done, sir."
 
 
+def open_linux_app(target: str) -> str:
+    t = target.lower().strip().rstrip("?.!")
+    if t.startswith("http://") or t.startswith("https://"):
+        subprocess.Popen(["xdg-open", t], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Opening {t}, sir."
+    if t in WEB_SHORTCUTS:
+        subprocess.Popen(["xdg-open", WEB_SHORTCUTS[t]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Opening {t.title()}, sir."
+    cmd = LINUX_APPS[t][0] if t in LINUX_APPS else t
+    if shutil.which(cmd):
+        subprocess.Popen([cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Launching {target.title()}, sir."
+    return f"I could not find {target} installed on this system, sir."
+
+
+def close_linux_app(target: str) -> str:
+    t = target.lower().strip().rstrip("?.!")
+    proc = LINUX_APPS[t][1] if t in LINUX_APPS else t
+    res = subprocess.run(["pkill", "-i", "-f", proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0:
+        return f"Closed {target.title()}, sir."
+    return f"{target.title()} does not appear to be running, sir."
+
+
+def transcribe_linux_audio(wav_path: Path) -> str:
+    wav_bytes = wav_path.read_bytes()
+    if groq_client:
+        try:
+            with open(wav_path, "rb") as f:
+                res = groq_client.audio.transcriptions.create(model="whisper-large-v3-turbo", file=f, response_format="text")
+            txt = res.strip() if isinstance(res, str) else getattr(res, "text", "").strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+    if GEMINI_API_KEY:
+        b64 = base64.b64encode(wav_bytes).decode("utf-8")
+        payload = json.dumps({
+            "contents": [{
+                "parts": [
+                    {"text": "Transcribe the user's speech accurately. Output ONLY the raw spoken words."},
+                    {"inline_data": {"mime_type": "audio/wav", "data": b64}},
+                ]
+            }]
+        }).encode("utf-8")
+        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                txt = " ".join(p.get("text", "") for p in parts).strip()
+                if txt:
+                    return txt
+            except Exception:
+                continue
+    raise RuntimeError("Configure GROQ_API_KEY or GEMINI_API_KEY in ~/jarvis/.env for voice transcription!")
+
+
+def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) -> None:
+    wav_path = Path(tempfile.gettempdir()) / "jarvis_linux_mic.wav"
+    set_hud_card(
+        f"{'Voxa Dictation' if dictate_mode else 'Listening to you, sir'}... ({seconds}s)",
+        active=True,
+        listening=True,
+        status="🎙️ LISTENING",
+        duration_ms=(seconds + 4) * 1000,
+    )
+    try:
+        if shutil.which("pw-record"):
+            subprocess.run(["timeout", str(seconds), "pw-record", "--rate=16000", "--channels=1", str(wav_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif shutil.which("arecord"):
+            subprocess.run(["arecord", "-d", str(seconds), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            notify_and_speak("No PipeWire or ALSA recorder found, sir.")
+            return
+        set_hud_card("Transcribing audio...", active=True, thinking=True, status="TRANSCRIBING...")
+        raw = transcribe_linux_audio(wav_path)
+        if not raw:
+            notify_and_speak("I did not catch that, sir.")
+            return
+        if dictate_mode:
+            cleaned = clean_jarvis_text(
+                call_llm([
+                    {"role": "system", "content": "Clean up raw speech transcript (remove filler words, fix punctuation, apply backtrack corrections like '2, actually 3' -> '3'). Output ONLY final text."},
+                    {"role": "user", "content": raw},
+                ]).choices[0].message.content
+            )
+            subprocess.run(["wl-copy"], input=cleaned.encode("utf-8"))
+            if shutil.which("wtype"):
+                subprocess.Popen(["wtype", cleaned])
+            set_hud_card(f"Voxa Typed/Copied: {cleaned}", active=True, thinking=False, status="✍ VOXA", duration_ms=6000)
+        else:
+            ask_jarvis(raw)
+    except Exception as e:
+        notify_and_speak(f"Voice error, sir: {e}")
+
+
 def try_instant_local_shortcut(prompt: str) -> str | None:
-    """0.01s zero-latency local matcher for common system commands & weather."""
+    """0.01s zero-latency local matcher for common system commands, open/close apps, notes, timers & weather."""
     q = prompt.lower().strip().rstrip("?.!")
+    if q in {"new chat", "clear chat", "clear memory", "reset chat", "forget conversation"}:
+        save_history([])
+        return "Conversation memory cleared, sir. Ready for a fresh topic."
     if q in {"battery", "battery level", "check battery", "what is my battery", "whats my battery", "what's my battery", "what is my battery level"}:
         return run_tool("battery")
+    if q in {"system stats", "pc stats", "cpu", "ram", "diagnostics"}:
+        mem = subprocess.getoutput("free -h | awk '/^Mem:/ {print $3 \" of \" $2}'").strip()
+        load = subprocess.getoutput("uptime | awk -F'load average:' '{print $2}'").strip().split(",")[0].strip()
+        return f"Memory usage is {mem} with system load {load}, sir."
+    if q in {"volume up", "louder", "increase volume"}:
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%+"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "Increased volume, sir."
+    if q in {"volume down", "quieter", "decrease volume"}:
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "Lowered volume, sir."
+    if q in {"mute", "unmute", "toggle mute"}:
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "Toggled audio mute, sir."
+    if q in {"lock pc", "lock screen", "lock"}:
+        subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "Locking workstation, sir."
+    if q in {"show notes", "my notes", "read notes"}:
+        if not NOTES_FILE.exists():
+            return "You have no saved notes yet, sir."
+        lines = [ln.strip() for ln in NOTES_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()][-5:]
+        return "Your latest notes, sir: " + " | ".join(lines)
+    if q in {"clear notes", "delete notes"}:
+        if NOTES_FILE.exists():
+            NOTES_FILE.unlink()
+        return "Cleared all saved notes, sir."
+
+    m_note = re.match(r"^(?:note|take a note|save note)\s+(.+)$", q)
+    if m_note:
+        txt = prompt[prompt.lower().find(m_note.group(1)):].strip()
+        with open(NOTES_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M')}] {txt}\n")
+        return f"Saved to your notes, sir: {txt}"
+
+    m_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9 ._-]+)$", q)
+    if m_open:
+        return open_linux_app(m_open.group(1))
+
+    m_close = re.match(r"^(?:close|kill|quit|exit|terminate)\s+([a-zA-Z0-9 ._-]+)$", q)
+    if m_close and m_close.group(1) not in {"jarvis", "hud"}:
+        return close_linux_app(m_close.group(1))
+
     if q in {"updates", "check updates", "system updates", "arch updates"}:
         return run_tool("updates")
     if q in {"toggle theme", "switch theme", "dark mode", "light mode"}:
@@ -809,6 +1015,16 @@ def ask_jarvis(prompt: str) -> None:
         msg = toggle_voice_mode()
         set_hud_card(msg, active=True, thinking=False, duration_ms=9000)
         return
+    if low == "--new-chat":
+        save_history([])
+        set_hud_card("Conversation memory cleared, sir. Ready for a fresh topic.", active=True, thinking=False, status="NEW CHAT", duration_ms=7000)
+        return
+    if low == "--dictate":
+        record_and_transcribe_linux(dictate_mode=True)
+        return
+    if low == "--listen":
+        record_and_transcribe_linux(dictate_mode=False)
+        return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)
         return
@@ -837,6 +1053,7 @@ def ask_jarvis(prompt: str) -> None:
     try:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
+            *load_history()[-12:],
             {"role": "user", "content": prompt},
         ]
         tools_to_use = tools if needs_action_tools(prompt) else None
@@ -865,7 +1082,9 @@ def ask_jarvis(prompt: str) -> None:
                 else:
                     notify_and_speak("Action completed, sir.")
         else:
-            notify_and_speak(final_text or "At your service, sir.", already_printed=True)
+            reply_out = final_text or "At your service, sir."
+            append_history(prompt, reply_out)
+            notify_and_speak(reply_out, already_printed=True)
     except Exception as e:
         notify_and_speak(f"Sir, the AI server timed out: {e}")
 

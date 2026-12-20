@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-⚡ J.A.R.V.I.S. for Windows 10/11
-Provides:
-  - Global Hotkey (Alt + A) -> Sleek floating Siri-style input bar
-  - Top-Center Futuristic J.A.R.V.I.S. Streaming HUD Card (Tkinter borderless overlay)
-  - Neural British Jarvis Voice (edge-tts + pygame) with Replay / Voice Toggle / Pin / Copy
-  - Live Web Search (ddgs), Instant Weather (wttr.in), Screen Vision (Pillow), Gmail, & System Controls
+⚡ J.A.R.V.I.S. 2.0 for Windows 10/11 (Voxa Dictation + Conversational AI + PC Control)
+Features:
+  - Alt + A         : Sleek draggable floating input bar (with Mic button)
+  - Alt + S         : Voice Talk to Jarvis (live sound-wave + auto-silence stop + multi-turn conversation!)
+  - Alt + V         : Voxa / Wispr-Flow Dictation (Groq Whisper / Gemini STT -> clean & paste at cursor!)
+  - Alt + Shift + V : Voxa Command Mode (highlight text -> speak edit instruction -> pastes rewritten text!)
+  - Movable, Draggable HUD with smooth fade-in/fade-out animations & live 11-bar Sound Wave Visualizer
+  - Persistent multi-turn conversation memory + Hands-Free Follow-Up Conversation Mode (Convo ON/OFF)
+  - Open & Close Windows apps, Volume, Timers, Notes, System Health (CPU/RAM/Battery), Screen Vision, Web Search, Gmail
+  - Built-in Settings Popup (⚙) to paste Groq/Gemini/TNSA keys, pick Mic, & switch Voice without editing .env!
 """
 import asyncio
 import base64
@@ -14,16 +18,22 @@ import email
 import imaplib
 import io
 import json
+import math
 import os
 import re
+import shutil
 import smtplib
+import subprocess
 import tempfile
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 import urllib.parse
 import urllib.request
+import wave
 import webbrowser
+from datetime import datetime
 from email.header import decode_header
 from email.message import EmailMessage
 from pathlib import Path
@@ -63,8 +73,20 @@ try:
 except Exception:
     HAS_PIL = False
 
+try:
+    import numpy as np
+    import sounddevice as sd
+    HAS_AUDIO = True
+except Exception:
+    HAS_AUDIO = False
+
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
+PREFS_FILE = BASE_DIR / "jarvis_prefs.json"
+HISTORY_FILE = BASE_DIR / "jarvis_history.json"
+NOTES_FILE = BASE_DIR / "jarvis_notes.txt"
+SPEECH_MP3 = Path(tempfile.gettempdir()) / "jarvis_win_speech.mp3"
+
 load_dotenv(ENV_FILE)
 
 API_KEY = os.getenv("TNSA_API_KEY", "").strip()
@@ -78,8 +100,6 @@ JARVIS_VOICE_RATE = os.getenv("JARVIS_VOICE_RATE", "+6%").strip()
 JARVIS_VOICE_PITCH = os.getenv("JARVIS_VOICE_PITCH", "-2Hz").strip()
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
 
-SPEECH_MP3 = Path(tempfile.gettempdir()) / "jarvis_win_speech.mp3"
-
 VOICE_PRESETS = {
     "ryan": ("en-GB-RyanNeural", "OG Iron Man Jarvis - Crisp British (Male)"),
     "thomas": ("en-GB-ThomasNeural", "Classic British Butler Jarvis (Male)"),
@@ -92,54 +112,153 @@ VOICE_PRESETS = {
 }
 
 SYSTEM_PROMPT = (
-    "You are J.A.R.V.I.S., Tony Stark's iconic British AI assistant, "
-    "running on the user's Windows PC. Address the user politely as 'sir'. "
+    "You are J.A.R.V.I.S., Tony Stark's iconic British AI assistant, running on the user's Windows PC. "
+    "Address the user politely as 'sir'. Remember the conversation history so you can hold a natural ongoing conversation. "
     "CRITICAL RULES:\n"
-    "1. Reply in 1 to 2 crisp, natural spoken sentences ONLY.\n"
-    "2. NEVER include internal reasoning, chain-of-thought notes, bullet headers like '**Greeting**:', or markdown formatting (*, **, #, `).\n"
+    "1. Reply in 1 to 3 crisp, natural spoken sentences ONLY (keep it concise and conversational).\n"
+    "2. NEVER include internal reasoning, chain-of-thought notes, bullet headers like '**Greeting**:', or markdown symbols (*, **, #, `).\n"
     "3. Output ONLY the final words Jarvis speaks out loud."
 )
 
 EXTRA_FAST_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
 
-tnsa_client = OpenAI(
-    base_url="https://api.tnsaai.com/v1",
-    api_key=API_KEY or "none",
-    default_headers={"x-api-key": API_KEY or "none"},
-    timeout=5.5,
-    max_retries=0,
-)
+# Smart Windows App & Website Launcher / Closer Registry
+WIN_APPS = {
+    "chrome": ("chrome", "chrome.exe"),
+    "google chrome": ("chrome", "chrome.exe"),
+    "edge": ("msedge", "msedge.exe"),
+    "microsoft edge": ("msedge", "msedge.exe"),
+    "brave": ("brave", "brave.exe"),
+    "firefox": ("firefox", "firefox.exe"),
+    "discord": (os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe --processStart Discord.exe"), "Discord.exe"),
+    "spotify": ("spotify:", "Spotify.exe"),
+    "steam": ("steam://open/main", "steam.exe"),
+    "vscode": ("code", "Code.exe"),
+    "vs code": ("code", "Code.exe"),
+    "visual studio code": ("code", "Code.exe"),
+    "notepad": ("notepad.exe", "notepad.exe"),
+    "calculator": ("calc.exe", "CalculatorApp.exe"),
+    "calc": ("calc.exe", "CalculatorApp.exe"),
+    "paint": ("mspaint.exe", "mspaint.exe"),
+    "explorer": ("explorer.exe", None),
+    "files": ("explorer.exe", None),
+    "file explorer": ("explorer.exe", None),
+    "cmd": ("cmd.exe", "cmd.exe"),
+    "command prompt": ("cmd.exe", "cmd.exe"),
+    "powershell": ("powershell.exe", "powershell.exe"),
+    "terminal": ("wt.exe", "WindowsTerminal.exe"),
+    "task manager": ("taskmgr.exe", "Taskmgr.exe"),
+    "settings": ("ms-settings:", "SystemSettings.exe"),
+    "word": ("winword", "WINWORD.EXE"),
+    "excel": ("excel", "EXCEL.EXE"),
+    "powerpoint": ("powerpnt", "POWERPNT.EXE"),
+    "vlc": ("vlc", "vlc.exe"),
+    "obs": ("obs64", "obs64.exe"),
+    "minecraft": ("minecraft:", "Minecraft.exe"),
+    "prism": ("prismlauncher", "prismlauncher.exe"),
+    "whatsapp": ("whatsapp:", "WhatsApp.exe"),
+    "snipping tool": ("snippingtool.exe", "SnippingTool.exe"),
+}
 
-gemini_client = (
-    OpenAI(
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        api_key=GEMINI_API_KEY,
+WEB_SHORTCUTS = {
+    "youtube": "https://www.youtube.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "groq": "https://console.groq.com/keys",
+    "reddit": "https://www.reddit.com",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "google": "https://www.google.com",
+    "instagram": "https://www.instagram.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+}
+
+tnsa_client = None
+gemini_client = None
+groq_client = None
+backup_client = OpenAI(base_url="https://text.pollinations.ai/openai", api_key="free", timeout=7.5, max_retries=0)
+
+
+def rebuild_api_clients():
+    global tnsa_client, gemini_client, groq_client
+    tnsa_client = OpenAI(
+        base_url="https://api.tnsaai.com/v1",
+        api_key=API_KEY or "none",
+        default_headers={"x-api-key": API_KEY or "none"},
         timeout=6.0,
         max_retries=0,
     )
-    if GEMINI_API_KEY
-    else None
-)
-
-groq_client = (
-    OpenAI(
-        base_url="https://api.groq.com/openai/v1",
-        api_key=GROQ_API_KEY,
-        timeout=6.0,
-        max_retries=0,
+    gemini_client = (
+        OpenAI(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key=GEMINI_API_KEY,
+            timeout=7.0,
+            max_retries=0,
+        )
+        if GEMINI_API_KEY
+        else None
     )
-    if GROQ_API_KEY
-    else None
-)
+    groq_client = (
+        OpenAI(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=GROQ_API_KEY,
+            timeout=7.0,
+            max_retries=0,
+        )
+        if GROQ_API_KEY
+        else None
+    )
 
-backup_client = OpenAI(
-    base_url="https://text.pollinations.ai/openai",
-    api_key="free",
-    timeout=6.5,
-    max_retries=0,
-)
+
+rebuild_api_clients()
 
 tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Open a desktop application or website on the user's Windows PC (e.g., chrome, discord, spotify, vscode, calculator, youtube, github).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "App name or website name/URL to open"}
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_app",
+            "description": "Close or terminate a running Windows application (e.g., chrome, discord, spotify, notepad, vscode).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "App name to close"}
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_timer",
+            "description": "Set a countdown timer that chimes and announces when finished.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "integer", "description": "Total duration in seconds"},
+                    "label": {"type": "string", "description": "Optional label for the timer"},
+                },
+                "required": ["seconds"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -159,7 +278,7 @@ tools = [
         "type": "function",
         "function": {
             "name": "system_action",
-            "description": "Run local Windows actions, control media, fix clipboard text, or check unread Gmail.",
+            "description": "Run local Windows actions: battery, system_stats, volume_up, volume_down, volume_mute, media_play_pause, media_next, media_prev, lock_pc, minimize_all, screenshot, fix_clipboard, unread_gmail, toggle_voice_mode, clear_memory.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -167,16 +286,39 @@ tools = [
                         "type": "string",
                         "enum": [
                             "battery",
-                            "fix_clipboard",
-                            "unread_gmail",
+                            "system_stats",
+                            "volume_up",
+                            "volume_down",
+                            "volume_mute",
                             "media_play_pause",
                             "media_next",
                             "media_prev",
+                            "lock_pc",
+                            "minimize_all",
+                            "screenshot",
+                            "fix_clipboard",
+                            "unread_gmail",
                             "toggle_voice_mode",
+                            "clear_memory",
                         ],
                     }
                 },
                 "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "quick_note",
+            "description": "Save, list, or clear quick personal notes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["add", "list", "clear"]},
+                    "text": {"type": "string", "description": "Note text when mode is add"},
+                },
+                "required": ["mode"],
             },
         },
     },
@@ -221,11 +363,12 @@ def _get_provider_candidates(tools_list=None):
             kw["tools"] = tools_list
         candidates.append((groq_client, kw))
     if gemini_client:
-        kw = {"model": "gemini-2.5-flash"}
-        if tools_list:
-            kw["tools"] = tools_list
-        candidates.append((gemini_client, kw))
-    if API_KEY and API_KEY != "put_your_tnsa_api_key_here":
+        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            kw = {"model": gmodel}
+            if tools_list:
+                kw["tools"] = tools_list
+            candidates.append((gemini_client, kw))
+    if API_KEY and API_KEY != "put_your_tnsa_api_key_here" and tnsa_client:
         kw = {"model": MODEL_NAME}
         if "4.3" in MODEL_NAME:
             kw["extra_body"] = EXTRA_FAST_BODY
@@ -281,73 +424,237 @@ def decode_mime_str(value: str | None) -> str:
     return "".join(decoded)
 
 
+def load_prefs() -> dict:
+    try:
+        if PREFS_FILE.exists():
+            return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def save_prefs(prefs: dict):
+    try:
+        PREFS_FILE.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_history() -> list[dict]:
+    try:
+        if HISTORY_FILE.exists():
+            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data[-16:]
+    except Exception:
+        pass
+    return []
+
+
+def save_history(history: list[dict]):
+    try:
+        HISTORY_FILE.write_text(json.dumps(history[-16:], indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def wav_bytes_from_pcm(chunks: list, sample_rate: int = 16000) -> bytes:
+    if not chunks:
+        return b""
+    audio = np.concatenate(chunks, axis=0)
+    audio_int16 = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_int16.tobytes())
+    return buf.getvalue()
+
+
+def transcribe_wav(wav_bytes: bytes) -> str:
+    """Fast STT: tries free Groq Whisper (whisper-large-v3-turbo) first, falls back to Gemini native audio!"""
+    if not wav_bytes:
+        return ""
+    # 1. Groq Whisper (Wispr Flow / Voxa speed: ~0.25s!)
+    if groq_client:
+        try:
+            f = io.BytesIO(wav_bytes)
+            f.name = "audio.wav"
+            res = groq_client.audio.transcriptions.create(
+                model="whisper-large-v3-turbo",
+                file=f,
+                response_format="text",
+            )
+            txt = res.strip() if isinstance(res, str) else getattr(res, "text", "").strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+
+    # 2. Gemini native audio fallback (works seamlessly with free Google Gemini API key!)
+    if GEMINI_API_KEY:
+        b64 = base64.b64encode(wav_bytes).decode("utf-8")
+        payload = json.dumps({
+            "contents": [{
+                "parts": [
+                    {"text": "Transcribe the user's speech accurately. Output ONLY the raw spoken words with no commentary."},
+                    {"inline_data": {"mime_type": "audio/wav", "data": b64}},
+                ]
+            }]
+        }).encode("utf-8")
+        for gmodel in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                txt = " ".join(p.get("text", "") for p in parts).strip()
+                if txt:
+                    return txt
+            except Exception:
+                continue
+
+    raise RuntimeError("No Groq or Gemini API key configured for voice transcription! Click ⚙ on the HUD to add one.")
+
+
 class JarvisWindowsApp:
     def __init__(self):
         self.root = tk.Tk()
         self.root.withdraw()
-        self.last_text = "All systems online, sir. Press Alt + A anytime to summon me."
+
+        self.prefs = load_prefs()
+        self.history: list[dict] = load_history()
+        self.last_text = "All systems online, sir. Alt+A to type, Alt+S to talk, Alt+V for Voxa dictation."
         self.pinned = False
+        self.convo_mode = bool(self.prefs.get("convo_mode", False))
+        self.mic_device = self.prefs.get("mic_device", None)
+
         self.hide_job = None
+        self.fade_job = None
+        self.hud_alpha = 0.0
+        self.hud_visible = False
+
+        # Live Sound-Wave Visualizer State
+        self.wave_mode = "IDLE"  # IDLE, LISTENING, THINKING, SPEAKING
+        self.mic_level = 0.0
+        self.wave_phase = 0.0
+        self.num_bars = 13
+
+        # Active Recording State
+        self.is_recording = False
+        self.record_stop_event = threading.Event()
+        self.record_purpose = None  # "ASK", "DICTATE", "COMMAND"
+
+        # Drag state
+        self._drag_ox = 0
+        self._drag_oy = 0
+        self._inp_drag_ox = 0
+        self._inp_drag_oy = 0
 
         self._build_hud_window()
         self._build_input_window()
+        self._start_wave_loop()
 
         if HAS_KEYBOARD:
             try:
                 keyboard.add_hotkey("alt+a", lambda: self.root.after(0, self.toggle_input_bar))
+                keyboard.add_hotkey("alt+s", lambda: self.root.after(0, lambda: self.toggle_voice_capture("ASK")))
+                keyboard.add_hotkey("alt+v", lambda: self.root.after(0, lambda: self.toggle_voice_capture("DICTATE")))
+                keyboard.add_hotkey("alt+shift+v", lambda: self.root.after(0, lambda: self.toggle_voice_capture("COMMAND")))
             except Exception:
                 pass
 
-        # Show initial welcome card
-        self.root.after(200, lambda: self.show_hud(self.last_text, status="READY (ALT + A)"))
+        self.root.after(220, lambda: self.show_hud(self.last_text, status="READY · ALT+A / S / V"))
 
+    # =========================================================================
+    # UI BUILDERS: Draggable Glassmorphic HUD + Sound Wave + Input Bar + Settings
+    # =========================================================================
     def _build_hud_window(self):
         self.hud = tk.Toplevel(self.root)
         self.hud.overrideredirect(True)
         self.hud.attributes("-topmost", True)
-        self.hud.configure(bg="#0b0e14")
+        try:
+            self.hud.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        self.hud.configure(bg="#090d14")
 
         self.hud_frame = tk.Frame(
-            self.hud, bg="#0b0e14", highlightbackground="#00d2ff", highlightthickness=1, padx=14, pady=10
+            self.hud, bg="#090d14", highlightbackground="#00d2ff", highlightthickness=1, padx=14, pady=9
         )
         self.hud_frame.pack(fill="both", expand=True)
 
-        header = tk.Frame(self.hud_frame, bg="#0b0e14")
-        header.pack(fill="x")
+        # Draggable Header Bar
+        self.header = tk.Frame(self.hud_frame, bg="#090d14", cursor="fleur")
+        self.header.pack(fill="x")
+        self.header.bind("<ButtonPress-1>", self._start_hud_drag)
+        self.header.bind("<B1-Motion>", self._on_hud_drag)
+        self.header.bind("<ButtonRelease-1>", self._end_hud_drag)
 
-        tk.Label(
-            header, text="⚡ J.A.R.V.I.S.", fg="#00d2ff", bg="#0b0e14", font=("Consolas", 10, "bold")
-        ).pack(side="left")
+        title_lbl = tk.Label(
+            self.header, text="⚡ J.A.R.V.I.S.", fg="#00d2ff", bg="#090d14", font=("Consolas", 10, "bold"), cursor="fleur"
+        )
+        title_lbl.pack(side="left")
+        title_lbl.bind("<ButtonPress-1>", self._start_hud_drag)
+        title_lbl.bind("<B1-Motion>", self._on_hud_drag)
+        title_lbl.bind("<ButtonRelease-1>", self._end_hud_drag)
+
+        # Live 13-Bar Animated Sound-Wave Equalizer Canvas!
+        self.wave_canvas = tk.Canvas(
+            self.header, width=82, height=20, bg="#090d14", highlightthickness=0, cursor="fleur"
+        )
+        self.wave_canvas.pack(side="left", padx=(8, 4))
+        self.wave_canvas.bind("<ButtonPress-1>", self._start_hud_drag)
+        self.wave_canvas.bind("<B1-Motion>", self._on_hud_drag)
+        self.wave_canvas.bind("<ButtonRelease-1>", self._end_hud_drag)
 
         self.status_lbl = tk.Label(
-            header, text="VOICE + HUD", fg="#8b949e", bg="#161b22", font=("Consolas", 8), padx=6, pady=1
+            self.header, text="READY", fg="#94a3b8", bg="#131a24", font=("Consolas", 8), padx=6, pady=1, cursor="fleur"
         )
-        self.status_lbl.pack(side="left", padx=8)
+        self.status_lbl.pack(side="left", padx=4)
+        self.status_lbl.bind("<ButtonPress-1>", self._start_hud_drag)
+        self.status_lbl.bind("<B1-Motion>", self._on_hud_drag)
+        self.status_lbl.bind("<ButtonRelease-1>", self._end_hud_drag)
 
-        btn_style = {"bg": "#161b22", "fg": "#e6edf3", "bd": 0, "font": ("Segoe UI", 8, "bold"), "padx": 6, "pady": 2, "cursor": "hand2"}
+        btn_style = {
+            "bg": "#141b26", "fg": "#e2e8f0", "activebackground": "#1e293b", "activeforeground": "#00d2ff",
+            "bd": 0, "font": ("Segoe UI", 8, "bold"), "padx": 6, "pady": 2, "cursor": "hand2"
+        }
 
-        tk.Button(header, text="✕", command=self.hide_hud, **btn_style).pack(side="right", padx=2)
-        self.pin_btn = tk.Button(header, text="📌 Pin", command=self.toggle_pin, **btn_style)
+        tk.Button(self.header, text="✕", command=self.hide_hud, **btn_style).pack(side="right", padx=2)
+        tk.Button(self.header, text="⚙", command=self.open_settings_dialog, **btn_style).pack(side="right", padx=2)
+        tk.Button(self.header, text="↺", command=self.reset_hud_position, **btn_style).pack(side="right", padx=2)
+        self.pin_btn = tk.Button(self.header, text="📌", command=self.toggle_pin, **btn_style)
         self.pin_btn.pack(side="right", padx=2)
-        tk.Button(header, text="📋 Copy", command=self.copy_text, **btn_style).pack(side="right", padx=2)
+        tk.Button(self.header, text="+New", command=self.clear_conversation, **btn_style).pack(side="right", padx=2)
+        self.convo_btn = tk.Button(
+            self.header,
+            text="💬Convo:ON" if self.convo_mode else "💬Convo",
+            command=self.toggle_convo_mode,
+            **btn_style,
+        )
+        self.convo_btn.pack(side="right", padx=2)
         self.mode_btn = tk.Button(
-            header,
-            text="🎙️ Voice ON" if JARVIS_VOICE_ENABLED else "💬 Text Only",
+            self.header,
+            text="🎙️ON" if JARVIS_VOICE_ENABLED else "🔇OFF",
             command=self.toggle_voice,
             **btn_style,
         )
         self.mode_btn.pack(side="right", padx=2)
-        tk.Button(header, text="🔊 Replay", command=self.replay_audio, **btn_style).pack(side="right", padx=2)
+        tk.Button(self.header, text="📋", command=self.copy_text, **btn_style).pack(side="right", padx=2)
+        tk.Button(self.header, text="🔊", command=self.replay_audio, **btn_style).pack(side="right", padx=2)
 
-        tk.Frame(self.hud_frame, bg="#21262d", height=1).pack(fill="x", pady=6)
+        tk.Frame(self.hud_frame, bg="#1e293b", height=1).pack(fill="x", pady=6)
 
         self.sub_lbl = tk.Label(
             self.hud_frame,
             text="",
-            fg="#ffffff",
-            bg="#0b0e14",
+            fg="#f8fafc",
+            bg="#090d14",
             font=("Segoe UI", 11),
-            wraplength=620,
+            wraplength=630,
             justify="left",
             anchor="w",
         )
@@ -358,30 +665,157 @@ class JarvisWindowsApp:
         self.inp_win = tk.Toplevel(self.root)
         self.inp_win.overrideredirect(True)
         self.inp_win.attributes("-topmost", True)
-        self.inp_win.configure(bg="#0b0e14")
+        self.inp_win.configure(bg="#090d14")
 
         frame = tk.Frame(
-            self.inp_win, bg="#0b0e14", highlightbackground="#00d2ff", highlightthickness=1, padx=14, pady=12
+            self.inp_win, bg="#090d14", highlightbackground="#00d2ff", highlightthickness=1, padx=12, pady=10
         )
         frame.pack(fill="both", expand=True)
 
-        tk.Label(
-            frame, text="⚡ Jarvis", fg="#00d2ff", bg="#0b0e14", font=("Consolas", 11, "bold")
-        ).pack(side="left", padx=(0, 10))
+        drag_lbl = tk.Label(
+            frame, text="⚡ Jarvis", fg="#00d2ff", bg="#090d14", font=("Consolas", 11, "bold"), cursor="fleur"
+        )
+        drag_lbl.pack(side="left", padx=(0, 8))
+        drag_lbl.bind("<ButtonPress-1>", self._start_inp_drag)
+        drag_lbl.bind("<B1-Motion>", self._on_inp_drag)
 
         self.entry = tk.Entry(
             frame,
-            bg="#161b22",
+            bg="#141b26",
             fg="#ffffff",
             insertbackground="#00d2ff",
             relief="flat",
-            font=("Segoe UI", 12),
-            width=44,
+            font=("Segoe UI", 11),
+            width=40,
         )
-        self.entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
         self.entry.bind("<Return>", self.on_submit)
         self.entry.bind("<Escape>", lambda e: self.inp_win.withdraw())
+
+        btn_s = {"bg": "#162130", "fg": "#00d2ff", "bd": 0, "font": ("Segoe UI", 9, "bold"), "padx": 8, "pady": 4, "cursor": "hand2"}
+        tk.Button(frame, text="🎙️ Talk", command=self._mic_from_input, **btn_s).pack(side="left", padx=2)
+        tk.Button(frame, text="✍ Voxa", command=self._voxa_from_input, **btn_s).pack(side="left", padx=2)
         self.inp_win.withdraw()
+
+    def _mic_from_input(self):
+        self.inp_win.withdraw()
+        self.toggle_voice_capture("ASK")
+
+    def _voxa_from_input(self):
+        self.inp_win.withdraw()
+        self.toggle_voice_capture("DICTATE")
+
+    # =========================================================================
+    # DRAGGABLE HUD + SMOOTH FADE-IN / FADE-OUT + LIVE SOUND-WAVE ENGINE
+    # =========================================================================
+    def _start_hud_drag(self, event):
+        self._drag_ox = event.x_root - self.hud.winfo_x()
+        self._drag_oy = event.y_root - self.hud.winfo_y()
+
+    def _on_hud_drag(self, event):
+        nx = event.x_root - self._drag_ox
+        ny = event.y_root - self._drag_oy
+        self.hud.geometry(f"+{nx}+{ny}")
+
+    def _end_hud_drag(self, _event):
+        self.prefs["hud_x"] = self.hud.winfo_x()
+        self.prefs["hud_y"] = self.hud.winfo_y()
+        save_prefs(self.prefs)
+
+    def reset_hud_position(self):
+        self.prefs.pop("hud_x", None)
+        self.prefs.pop("hud_y", None)
+        save_prefs(self.prefs)
+        sw = self.root.winfo_screenwidth()
+        w = max(540, min(700, self.hud.winfo_reqwidth()))
+        self.hud.geometry(f"+{(sw - w) // 2}+14")
+
+    def _start_inp_drag(self, event):
+        self._inp_drag_ox = event.x_root - self.inp_win.winfo_x()
+        self._inp_drag_oy = event.y_root - self.inp_win.winfo_y()
+
+    def _on_inp_drag(self, event):
+        self.inp_win.geometry(f"+{event.x_root - self._inp_drag_ox}+{event.y_root - self._inp_drag_oy}")
+
+    def _animate_fade(self, target_alpha: float, on_done=None):
+        if self.fade_job:
+            try:
+                self.root.after_cancel(self.fade_job)
+            except Exception:
+                pass
+            self.fade_job = None
+
+        step = 0.12 if target_alpha > self.hud_alpha else -0.10
+        self.hud_alpha = max(0.0, min(0.95, self.hud_alpha + step))
+        try:
+            self.hud.attributes("-alpha", self.hud_alpha)
+        except Exception:
+            pass
+
+        done = (step > 0 and self.hud_alpha >= target_alpha - 0.01) or (step < 0 and self.hud_alpha <= target_alpha + 0.01)
+        if done:
+            self.hud_alpha = target_alpha
+            try:
+                self.hud.attributes("-alpha", target_alpha)
+            except Exception:
+                pass
+            if on_done:
+                on_done()
+        else:
+            self.fade_job = self.root.after(16, lambda: self._animate_fade(target_alpha, on_done))
+
+    def _start_wave_loop(self):
+        self._draw_wave_frame()
+
+    def _draw_wave_frame(self):
+        if self.hud_visible:
+            c = self.wave_canvas
+            c.delete("all")
+            self.wave_phase += 0.28
+
+            # Auto-detect active TTS playback for SPEAKING waveform
+            mode = self.wave_mode
+            if mode == "IDLE" and HAS_PYGAME and pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                mode = "SPEAKING"
+
+            color = "#00d2ff"
+            if mode == "LISTENING":
+                color = "#10b981"
+            elif mode == "SPEAKING":
+                color = "#38bdf8"
+            elif mode == "THINKING":
+                color = "#f59e0b"
+
+            # Accent border tracks live state!
+            try:
+                self.hud_frame.configure(highlightbackground=color)
+            except Exception:
+                pass
+
+            w, h = 82, 20
+            mid = h / 2.0
+            bar_w = 3
+            gap = 3
+            x0 = 4
+
+            for i in range(self.num_bars):
+                center_weight = 1.0 - abs(i - (self.num_bars - 1) / 2.0) / ((self.num_bars + 1) / 2.0)
+                if mode == "LISTENING":
+                    amp = max(0.18, min(1.0, self.mic_level * 2.4))
+                    val = abs(math.sin(self.wave_phase * 1.4 + i * 0.7)) * amp * center_weight
+                elif mode == "SPEAKING":
+                    val = (0.3 + 0.7 * abs(math.sin(self.wave_phase * 1.3 + i * 0.65) * math.cos(self.wave_phase * 0.5 + i * 0.3))) * center_weight
+                elif mode == "THINKING":
+                    val = (0.2 + 0.65 * (0.5 + 0.5 * math.sin(self.wave_phase * 0.9 - i * 0.55))) * center_weight
+                else:
+                    val = 0.14 + 0.10 * math.sin(self.wave_phase * 0.35 + i * 0.5)
+
+                bh = max(2.0, val * (h - 3))
+                x = x0 + i * (bar_w + gap)
+                bar_col = "#facc15" if (mode == "SPEAKING" and bh > 12) else color
+                c.create_rectangle(x, mid - bh / 2, x + bar_w, mid + bh / 2, fill=bar_col, outline="")
+
+        self.root.after(40, self._draw_wave_frame)
 
     def toggle_input_bar(self):
         if self.inp_win.state() == "normal":
@@ -389,7 +823,7 @@ class JarvisWindowsApp:
         else:
             sw = self.root.winfo_screenwidth()
             sh = self.root.winfo_screenheight()
-            w, h = 540, 56
+            w, h = 610, 56
             x = (sw - w) // 2
             y = int(sh * 0.28)
             self.inp_win.geometry(f"{w}x{h}+{x}+{y}")
@@ -402,38 +836,69 @@ class JarvisWindowsApp:
         query = self.entry.get().strip()
         self.inp_win.withdraw()
         if query:
-            threading.Thread(target=self.process_query, args=(query,), daemon=True).start()
+            threading.Thread(target=self.process_query, args=(query, False), daemon=True).start()
 
-    def show_hud(self, text: str, status: str | None = None, duration_ms: int = 12000):
+    def show_hud(self, text: str, status: str | None = None, duration_ms: int = 12000, wave_mode: str | None = None):
+        if wave_mode is not None:
+            self.wave_mode = wave_mode
         self.sub_lbl.configure(text=text)
         default_status = "VOICE + HUD" if JARVIS_VOICE_ENABLED else "TEXT ONLY"
         self.status_lbl.configure(text=status or default_status)
         self.hud.update_idletasks()
         sw = self.root.winfo_screenwidth()
-        w = max(480, min(680, self.hud.winfo_reqwidth()))
+        w = max(550, min(700, self.hud.winfo_reqwidth()))
         h = self.hud.winfo_reqheight()
-        x = (sw - w) // 2
-        self.hud.geometry(f"{w}x{h}+{x}+14")
-        self.hud.deiconify()
-        self.hud.lift()
+
+        if "hud_x" in self.prefs and "hud_y" in self.prefs:
+            x = max(0, min(sw - w, int(self.prefs["hud_x"])))
+            y = max(0, int(self.prefs["hud_y"]))
+        else:
+            x = (sw - w) // 2
+            y = 14
+
+        self.hud.geometry(f"{w}x{h}+{x}+{y}")
+        if not self.hud_visible:
+            self.hud_visible = True
+            self.hud.deiconify()
+            self.hud.lift()
+            self._animate_fade(0.95)
+        else:
+            self.hud.lift()
 
         if self.hide_job:
             self.root.after_cancel(self.hide_job)
-        if not self.pinned:
+        if not self.pinned and not self.is_recording:
             self.hide_job = self.root.after(duration_ms, self.hide_hud)
 
     def hide_hud(self):
         self.pinned = False
-        self.pin_btn.configure(text="📌 Pin")
-        self.hud.withdraw()
+        self.pin_btn.configure(text="📌")
+        self.wave_mode = "IDLE"
         if HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
 
+        def _after_fade():
+            self.hud_visible = False
+            self.hud.withdraw()
+
+        self._animate_fade(0.0, on_done=_after_fade)
+
     def toggle_pin(self):
         self.pinned = not self.pinned
-        self.pin_btn.configure(text="📌 Pinned" if self.pinned else "📌 Pin")
+        self.pin_btn.configure(text="📍" if self.pinned else "📌")
         if self.pinned and self.hide_job:
             self.root.after_cancel(self.hide_job)
+
+    def toggle_convo_mode(self):
+        self.convo_mode = not self.convo_mode
+        self.prefs["convo_mode"] = self.convo_mode
+        save_prefs(self.prefs)
+        self.convo_btn.configure(text="💬Convo:ON" if self.convo_mode else "💬Convo")
+
+    def clear_conversation(self):
+        self.history.clear()
+        save_history(self.history)
+        self.show_hud("Conversation memory cleared, sir. Ready for a fresh topic.", status="NEW CHAT", duration_ms=6000)
 
     def copy_text(self):
         if HAS_PYPERCLIP:
@@ -446,17 +911,252 @@ class JarvisWindowsApp:
         global JARVIS_VOICE_ENABLED
         JARVIS_VOICE_ENABLED = not JARVIS_VOICE_ENABLED
         set_key(str(ENV_FILE), "JARVIS_VOICE_ENABLED", "1" if JARVIS_VOICE_ENABLED else "0")
-        self.mode_btn.configure(text="🎙️ Voice ON" if JARVIS_VOICE_ENABLED else "💬 Text Only")
+        self.mode_btn.configure(text="🎙️ON" if JARVIS_VOICE_ENABLED else "🔇OFF")
         if not JARVIS_VOICE_ENABLED and HAS_PYGAME and pygame.mixer.get_init():
             pygame.mixer.music.stop()
 
     def replay_audio(self):
-        threading.Thread(target=self._speak_worker, args=(self.last_text, True), daemon=True).start()
+        threading.Thread(target=self._speak_worker, args=(self.last_text, True, False), daemon=True).start()
 
-    def _speak_worker(self, text: str, force: bool = False):
+    # =========================================================================
+    # SETTINGS POPUP (Zero Notepad .env Editing for Windows 10 Users!)
+    # =========================================================================
+    def open_settings_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("J.A.R.V.I.S. 2.0 Settings")
+        win.configure(bg="#0d1117")
+        win.attributes("-topmost", True)
+        win.geometry("490x420")
+
+        lbl_s = {"bg": "#0d1117", "fg": "#94a3b8", "font": ("Segoe UI", 9, "bold")}
+        ent_s = {"bg": "#161b22", "fg": "#f8fafc", "insertbackground": "#00d2ff", "relief": "flat", "font": ("Consolas", 9), "width": 46}
+
+        tk.Label(win, text="⚡ J.A.R.V.I.S. 2.0 CONFIGURATION", bg="#0d1117", fg="#00d2ff", font=("Consolas", 11, "bold")).pack(pady=(12, 8))
+
+        def add_field(label_text, initial, secret=False):
+            f = tk.Frame(win, bg="#0d1117")
+            f.pack(fill="x", padx=18, pady=4)
+            tk.Label(f, text=label_text, **lbl_s).pack(anchor="w")
+            e = tk.Entry(f, show="*" if secret else "", **ent_s)
+            e.insert(0, initial)
+            e.pack(fill="x", ipady=4, pady=(2, 0))
+            return e
+
+        e_groq = add_field("Free Groq API Key (Best for Voxa + Fast AI — console.groq.com/keys):", GROQ_API_KEY, secret=True)
+        e_gemini = add_field("Free Google Gemini API Key (Fallback AI + Voice STT):", GEMINI_API_KEY, secret=True)
+        e_tnsa = add_field("Custom TNSA API Key (Optional):", API_KEY, secret=True)
+
+        # Voice preset picker
+        vf = tk.Frame(win, bg="#0d1117")
+        vf.pack(fill="x", padx=18, pady=6)
+        tk.Label(vf, text="Jarvis Neural Voice:", **lbl_s).pack(anchor="w")
+        cur_preset = "ryan"
+        for k, (vid, _) in VOICE_PRESETS.items():
+            if vid == JARVIS_VOICE:
+                cur_preset = k
+        voice_var = tk.StringVar(value=cur_preset)
+        ttk.Combobox(vf, textvariable=voice_var, values=list(VOICE_PRESETS.keys()), state="readonly").pack(fill="x", pady=(2, 0))
+
+        # Hotkeys reference card
+        hk = (
+            "Hotkeys:  Alt+A = Input Bar  |  Alt+S = Voice Talk to Jarvis\n"
+            "          Alt+V = Voxa Dictation  |  Alt+Shift+V = Voxa Edit Selected Text\n"
+            "Drag the HUD header anywhere to move it!"
+        )
+        tk.Label(win, text=hk, bg="#141b26", fg="#38bdf8", font=("Consolas", 8), justify="left", padx=10, pady=8).pack(fill="x", padx=18, pady=10)
+
+        def save_all():
+            global GROQ_API_KEY, GEMINI_API_KEY, API_KEY, JARVIS_VOICE
+            GROQ_API_KEY = e_groq.get().strip()
+            GEMINI_API_KEY = e_gemini.get().strip()
+            API_KEY = e_tnsa.get().strip()
+            pk = voice_var.get()
+            if pk in VOICE_PRESETS:
+                JARVIS_VOICE = VOICE_PRESETS[pk][0]
+            ENV_FILE.touch(exist_ok=True)
+            set_key(str(ENV_FILE), "GROQ_API_KEY", GROQ_API_KEY)
+            set_key(str(ENV_FILE), "GEMINI_API_KEY", GEMINI_API_KEY)
+            set_key(str(ENV_FILE), "TNSA_API_KEY", API_KEY)
+            set_key(str(ENV_FILE), "JARVIS_VOICE", JARVIS_VOICE)
+            rebuild_api_clients()
+            win.destroy()
+            self.show_hud("Settings saved and AI engines recalibrated, sir.", status="SAVED", duration_ms=6000)
+
+        tk.Button(
+            win, text="SAVE & APPLY", command=save_all,
+            bg="#00d2ff", fg="#090d14", bd=0, font=("Segoe UI", 10, "bold"), padx=18, pady=6, cursor="hand2"
+        ).pack(pady=6)
+
+    # =========================================================================
+    # VOXA / WISPR-FLOW VOICE RECORDING, DICTATION & COMMAND MODE
+    # =========================================================================
+    def toggle_voice_capture(self, purpose: str):
+        if not HAS_AUDIO:
+            self.show_hud("Voice packages missing, sir. Please re-run setup_windows.bat to install sounddevice & numpy.", status="AUDIO MISSING")
+            return
+        if self.is_recording:
+            self.record_stop_event.set()
+            return
+
+        selected_text = ""
+        if purpose == "COMMAND" and HAS_KEYBOARD and HAS_PYPERCLIP:
+            old_clip = pyperclip.paste()
+            try:
+                keyboard.send("ctrl+c")
+                time.sleep(0.14)
+                selected_text = pyperclip.paste()
+                if selected_text == old_clip:
+                    selected_text = pyperclip.paste()
+            except Exception:
+                pass
+
+        self.is_recording = True
+        self.record_purpose = purpose
+        self.record_stop_event.clear()
+        label = {
+            "ASK": "Listening to you, sir... (speak now, auto-stops on pause or Alt+S)",
+            "DICTATE": "Voxa Dictation live... (speak freely, press Alt+V or pause to insert)",
+            "COMMAND": "Voxa Command Mode... (say how to rewrite your selected text)",
+        }.get(purpose, "Listening...")
+        self.show_hud(label, status="🎙️ LISTENING", duration_ms=30000, wave_mode="LISTENING")
+        threading.Thread(target=self._record_and_dispatch, args=(purpose, selected_text), daemon=True).start()
+
+    def _record_and_dispatch(self, purpose: str, selected_text: str):
+        sample_rate = 16000
+        chunks = []
+        started_speaking = False
+        silence_frames = 0
+        max_seconds = 25.0
+        start_time = time.time()
+
+        def callback(indata, frames, time_info, status):
+            nonlocal started_speaking, silence_frames
+            chunks.append(indata.copy())
+            rms = float(np.sqrt(np.mean(indata ** 2)))
+            self.mic_level = min(1.0, rms * 14.0)
+            if rms > 0.014:
+                started_speaking = True
+                silence_frames = 0
+            elif started_speaking:
+                silence_frames += 1
+
+        try:
+            with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=1024, device=self.mic_device, callback=callback):
+                while not self.record_stop_event.is_set():
+                    elapsed = time.time() - start_time
+                    # Auto-stop after 1.35s of silence once user spoke, or 5.5s if nobody spoke
+                    if started_speaking and silence_frames >= 22:
+                        break
+                    if not started_speaking and elapsed >= 5.5:
+                        break
+                    if elapsed >= max_seconds:
+                        break
+                    time.sleep(0.05)
+        except Exception as e:
+            self.is_recording = False
+            self.mic_level = 0.0
+            self.root.after(0, lambda err=str(e): self.show_hud(f"Microphone error, sir: {err}", status="MIC ERROR", wave_mode="IDLE"))
+            return
+
+        self.is_recording = False
+        self.mic_level = 0.0
+
+        if not started_speaking or not chunks:
+            self.root.after(0, lambda: self.show_hud("No speech detected, sir.", status="IDLE", duration_ms=3000, wave_mode="IDLE"))
+            return
+
+        self.root.after(0, lambda: self.show_hud("Transcribing audio...", status="TRANSCRIBING...", duration_ms=15000, wave_mode="THINKING"))
+        try:
+            wav_data = wav_bytes_from_pcm(chunks, sample_rate)
+            raw_text = transcribe_wav(wav_data)
+            if not raw_text:
+                self.root.after(0, lambda: self.show_hud("I did not catch that, sir.", status="IDLE", duration_ms=4000, wave_mode="IDLE"))
+                return
+
+            if purpose == "DICTATE":
+                cleaned = self._voxa_polish(raw_text)
+                self._paste_at_cursor(cleaned)
+                self.root.after(0, lambda t=cleaned: self.show_hud(f"Typed: {t}", status="✍ VOXA INSERTED", duration_ms=5000, wave_mode="IDLE"))
+            elif purpose == "COMMAND":
+                rewritten = self._voxa_command_edit(selected_text, raw_text)
+                self._paste_at_cursor(rewritten)
+                self.root.after(0, lambda t=rewritten: self.show_hud(f"Replaced: {t[:120]}", status="✍ VOXA EDITED", duration_ms=6000, wave_mode="IDLE"))
+            else:
+                low = raw_text.lower().strip().rstrip(".!?")
+                if low in {"goodbye", "bye", "thanks jarvis", "thank you jarvis", "that's all", "stop", "cancel"}:
+                    self.finish_reply("Very well, sir. Standing by.", from_voice=False)
+                    return
+                self.process_query(raw_text, from_voice=True)
+        except Exception as e:
+            self.root.after(0, lambda err=str(e): self.show_hud(f"Voice error, sir: {err}", status="ERROR", duration_ms=9000, wave_mode="IDLE"))
+
+    def _voxa_polish(self, raw_text: str) -> str:
+        """Voxa / Wispr Flow post-processor: removes filler words, fixes grammar & handles backtrack ('2, actually 3' -> '3')."""
+        try:
+            res, _ = self.stream_llm(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a fast dictation cleaner like Wispr Flow / Voxa. "
+                            "Clean up the user's raw speech transcript: remove filler words (um, uh, like), fix capitalization & punctuation, "
+                            "and apply self-corrections/backtracks (e.g. 'meet at 2, actually 3' -> 'Meet at 3.'). "
+                            "Output ONLY the final cleaned text to type into the user's cursor. Zero quotes, zero commentary."
+                        ),
+                    },
+                    {"role": "user", "content": raw_text},
+                ],
+                update_hud=False,
+            )
+            return res.strip() or raw_text
+        except Exception:
+            return raw_text
+
+    def _voxa_command_edit(self, selected: str, instruction: str) -> str:
+        res, _ = self.stream_llm(
+            [
+                {
+                    "role": "system",
+                    "content": "Apply the user's voice editing instruction to the selected text. Output ONLY the final rewritten text with no explanations or markdown fences.",
+                },
+                {"role": "user", "content": f"Selected text:\n{selected}\n\nInstruction: {instruction}"},
+            ],
+            update_hud=False,
+        )
+        return res.strip() or selected
+
+    def _paste_at_cursor(self, text: str):
+        if not HAS_PYPERCLIP:
+            return
+        old = ""
+        try:
+            old = pyperclip.paste()
+        except Exception:
+            pass
+        pyperclip.copy(text)
+        time.sleep(0.06)
+        if HAS_KEYBOARD:
+            keyboard.send("ctrl+v")
+        else:
+            ctypes.windll.user32.keybd_event(0x11, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(0x56, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(0x56, 0, 2, 0)
+            ctypes.windll.user32.keybd_event(0x11, 0, 2, 0)
+        time.sleep(0.22)
+        try:
+            pyperclip.copy(old)
+        except Exception:
+            pass
+
+    # =========================================================================
+    # NEURAL VOICE OUTPUT + HANDS-FREE FOLLOW-UP CONVERSATION LOOP
+    # =========================================================================
+    def _speak_worker(self, text: str, force: bool = False, trigger_followup: bool = False):
         if not (JARVIS_VOICE_ENABLED or force):
+            self.wave_mode = "IDLE"
             return
         try:
+            self.wave_mode = "SPEAKING"
             if HAS_PYGAME and pygame.mixer.get_init():
                 pygame.mixer.music.stop()
                 pygame.mixer.music.unload()
@@ -468,17 +1168,30 @@ class JarvisWindowsApp:
             if HAS_PYGAME and pygame.mixer.get_init():
                 pygame.mixer.music.load(str(SPEECH_MP3))
                 pygame.mixer.music.play()
+                while pygame.mixer.music.get_busy():
+                    time.sleep(0.08)
         except Exception:
             pass
+        finally:
+            self.wave_mode = "IDLE"
+            if trigger_followup and self.convo_mode and HAS_AUDIO and not self.is_recording:
+                time.sleep(0.25)
+                self.root.after(0, lambda: self.toggle_voice_capture("ASK"))
 
-    def finish_reply(self, text: str, force_speak: bool = False):
+    def finish_reply(self, text: str, force_speak: bool = False, from_voice: bool = False, user_prompt: str | None = None):
         cleaned = clean_jarvis_text(text)
         self.last_text = cleaned
-        est_ms = max(10000, min(22000, len(cleaned) * 120))
-        self.root.after(0, lambda: self.show_hud(cleaned, duration_ms=est_ms))
-        self._speak_worker(cleaned, force=force_speak)
+        if user_prompt:
+            self.history.append({"role": "user", "content": user_prompt})
+            self.history.append({"role": "assistant", "content": cleaned})
+            self.history = self.history[-16:]
+            save_history(self.history)
 
-    def stream_llm(self, messages: list[dict], tools_list=None) -> tuple[str, list[dict]]:
+        est_ms = max(10000, min(22000, len(cleaned) * 120))
+        self.root.after(0, lambda: self.show_hud(cleaned, duration_ms=est_ms, wave_mode="SPEAKING" if (JARVIS_VOICE_ENABLED or force_speak) else "IDLE"))
+        self._speak_worker(cleaned, force=force_speak, trigger_followup=from_voice)
+
+    def stream_llm(self, messages: list[dict], tools_list=None, update_hud: bool = True) -> tuple[str, list[dict]]:
         last_err = None
         for client_obj, kw in _get_provider_candidates(tools_list):
             try:
@@ -503,12 +1216,12 @@ class JarvisWindowsApp:
                     if piece:
                         acc += piece
                         now = time.time()
-                        if now - last_ui >= 0.08:
+                        if update_hud and now - last_ui >= 0.08:
                             partial = clean_jarvis_text(acc, allow_empty=True)
                             if partial:
                                 self.root.after(
                                     0,
-                                    lambda p=partial: self.show_hud(p + " ▍", status="STREAMING...", duration_ms=18000),
+                                    lambda p=partial: self.show_hud(p + " ▍", status="STREAMING...", duration_ms=18000, wave_mode="THINKING"),
                                 )
                                 last_ui = now
                 tcs = [tc_map[i] for i in sorted(tc_map.keys()) if tc_map[i]["name"]]
@@ -519,6 +1232,88 @@ class JarvisWindowsApp:
                 continue
         raise RuntimeError(last_err or "All AI providers timed out")
 
+    # =========================================================================
+    # ACTUALLY USEFUL WINDOWS 10/11 PC CONTROLS (OPEN/CLOSE APPS, TIMERS, ETC.)
+    # =========================================================================
+    def open_windows_app(self, target: str) -> str:
+        t = target.lower().strip().rstrip(".!?")
+        if t.startswith("http://") or t.startswith("https://"):
+            webbrowser.open(t)
+            return f"Opening {t} in your browser, sir."
+        if t in WEB_SHORTCUTS:
+            webbrowser.open(WEB_SHORTCUTS[t])
+            return f"Opening {t.title()}, sir."
+        if t in WIN_APPS:
+            cmd, _ = WIN_APPS[t]
+            try:
+                if cmd.endswith(":") or "://" in cmd:
+                    os.startfile(cmd)
+                else:
+                    subprocess.Popen(cmd, shell=True)
+                return f"Launching {target.title()}, sir."
+            except Exception as e:
+                return f"Could not launch {target}, sir: {e}"
+        # Generic fallback: try Start menu / PATH / .com website
+        try:
+            subprocess.Popen(f'start "" "{target}"', shell=True)
+            return f"Opening {target}, sir."
+        except Exception as e:
+            return f"I could not open {target}, sir: {e}"
+
+    def close_windows_app(self, target: str) -> str:
+        t = target.lower().strip().rstrip(".!?")
+        proc_name = None
+        if t in WIN_APPS and WIN_APPS[t][1]:
+            proc_name = WIN_APPS[t][1]
+        else:
+            proc_name = t if t.endswith(".exe") else f"{t}.exe"
+        res = subprocess.run(["taskkill", "/IM", proc_name, "/F"], capture_output=True, text=True)
+        if res.returncode == 0:
+            return f"Closed {target.title()}, sir."
+        # Try matching running process via psutil
+        if HAS_PSUTIL:
+            killed = 0
+            for p in psutil.process_iter(["name"]):
+                try:
+                    nm = (p.info["name"] or "").lower()
+                    if t in nm:
+                        p.terminate()
+                        killed += 1
+                except Exception:
+                    pass
+            if killed > 0:
+                return f"Closed {target.title()}, sir."
+        return f"{target.title()} does not appear to be running, sir."
+
+    def start_timer(self, seconds: int, label: str = "") -> str:
+        seconds = max(1, min(86400, int(seconds)))
+        clean_label = (label or "").strip()
+        nice = f"{seconds // 60} minute{'s' if seconds // 60 != 1 else ''}" if seconds >= 60 and seconds % 60 == 0 else f"{seconds} seconds"
+
+        def _timer_thread():
+            time.sleep(seconds)
+            msg = f"Sir, your {nice} {clean_label} timer has finished." if clean_label else f"Sir, your {nice} timer has finished."
+            self.finish_reply(msg, force_speak=True)
+
+        threading.Thread(target=_timer_thread, daemon=True).start()
+        return f"Timer set for {nice}" + (f" for {clean_label}, sir." if clean_label else ", sir.")
+
+    def handle_quick_note(self, mode: str, text: str = "") -> str:
+        if mode == "add" and text.strip():
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            with open(NOTES_FILE, "a", encoding="utf-8") as f:
+                f.write(f"[{stamp}] {text.strip()}\n")
+            return f"Saved to your notes, sir: {text.strip()}"
+        elif mode == "clear":
+            if NOTES_FILE.exists():
+                NOTES_FILE.unlink()
+            return "Cleared all saved notes, sir."
+        else:
+            if not NOTES_FILE.exists():
+                return "You have no saved notes yet, sir."
+            lines = [ln.strip() for ln in NOTES_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()][-5:]
+            return "Your latest notes, sir: " + " | ".join(lines)
+
     def run_windows_action(self, action: str) -> str:
         if action == "battery":
             if HAS_PSUTIL and psutil.sensors_battery():
@@ -526,6 +1321,27 @@ class JarvisWindowsApp:
                 state = "charging" if b.power_plugged else "discharging"
                 return f"Battery is at {int(b.percent)} percent and {state}, sir."
             return "Running on desktop AC power, sir."
+        elif action == "system_stats":
+            if not HAS_PSUTIL:
+                return "System diagnostics require psutil, sir."
+            cpu = int(psutil.cpu_percent(interval=0.25))
+            vm = psutil.virtual_memory()
+            used_gb = vm.used / (1024 ** 3)
+            tot_gb = vm.total / (1024 ** 3)
+            bat = psutil.sensors_battery()
+            bat_str = f", battery {int(bat.percent)}%" if bat else ""
+            return f"CPU is at {cpu} percent, RAM is {used_gb:.1f} of {tot_gb:.1f} gigabytes{bat_str}, sir."
+        elif action == "volume_up":
+            for _ in range(5):
+                ctypes.windll.user32.keybd_event(0xAF, 0, 0, 0)
+            return "Increased system volume, sir."
+        elif action == "volume_down":
+            for _ in range(5):
+                ctypes.windll.user32.keybd_event(0xAE, 0, 0, 0)
+            return "Lowered system volume, sir."
+        elif action == "volume_mute":
+            ctypes.windll.user32.keybd_event(0xAD, 0, 0, 0)
+            return "Toggled audio mute, sir."
         elif action == "media_play_pause":
             ctypes.windll.user32.keybd_event(0xB3, 0, 0, 0)
             return "Toggled media playback, sir."
@@ -535,18 +1351,37 @@ class JarvisWindowsApp:
         elif action == "media_prev":
             ctypes.windll.user32.keybd_event(0xB1, 0, 0, 0)
             return "Returned to the previous track, sir."
+        elif action == "lock_pc":
+            ctypes.windll.user32.LockWorkStation()
+            return "Workstation locked, sir."
+        elif action == "minimize_all":
+            if HAS_KEYBOARD:
+                keyboard.send("win+d")
+            return "Minimized all open windows, sir."
+        elif action == "screenshot":
+            if not HAS_PIL:
+                return "Screenshot requires Pillow, sir."
+            self.root.after(0, self.hud.withdraw)
+            time.sleep(0.18)
+            img = ImageGrab.grab()
+            out_path = Path.home() / "Desktop" / f"jarvis_shot_{datetime.now().strftime('%H%M%S')}.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(out_path)
+            return f"Screenshot saved to your Desktop as {out_path.name}, sir."
+        elif action == "clear_memory":
+            self.history.clear()
+            save_history(self.history)
+            return "Conversation memory cleared, sir."
         elif action == "fix_clipboard":
             clip = pyperclip.paste() if HAS_PYPERCLIP else ""
             if not clip.strip():
                 return "Your clipboard is currently empty, sir."
             text, _ = self.stream_llm(
                 [
-                    {
-                        "role": "system",
-                        "content": "Fix any code, config, or grammar in the user's text. Output ONLY the corrected text.",
-                    },
+                    {"role": "system", "content": "Fix any code, config, or grammar in the user's text. Output ONLY the corrected text."},
                     {"role": "user", "content": clip},
-                ]
+                ],
+                update_hud=False,
             )
             if HAS_PYPERCLIP:
                 pyperclip.copy(text)
@@ -579,31 +1414,81 @@ class JarvisWindowsApp:
             return "Toggled voice mode, sir."
         return "Action completed, sir."
 
-    def process_query(self, prompt: str):
-        self.root.after(0, lambda: self.show_hud(f'"{prompt}"', status="THINKING...", duration_ms=16000))
+    # =========================================================================
+    # INSTANT 0.01s SHORTCUTS + FULL CONVERSATIONAL AI ROUTER
+    # =========================================================================
+    def _try_instant_shortcut(self, prompt: str) -> str | None:
+        q = prompt.lower().strip().rstrip("?.!")
+        if q in {"new chat", "clear chat", "clear memory", "reset chat", "forget conversation"}:
+            return self.run_windows_action("clear_memory")
+        if q in {"system stats", "pc stats", "cpu", "ram", "check ram", "check cpu", "diagnostics"}:
+            return self.run_windows_action("system_stats")
+        if q in {"volume up", "louder", "turn up volume", "increase volume"}:
+            return self.run_windows_action("volume_up")
+        if q in {"volume down", "quieter", "turn down volume", "decrease volume"}:
+            return self.run_windows_action("volume_down")
+        if q in {"mute", "unmute", "toggle mute", "mute volume"}:
+            return self.run_windows_action("volume_mute")
+        if q in {"lock pc", "lock screen", "lock computer", "lock workstation"}:
+            return self.run_windows_action("lock_pc")
+        if q in {"minimize all", "show desktop", "hide all windows"}:
+            return self.run_windows_action("minimize_all")
+        if q in {"take screenshot", "screenshot", "save screenshot"}:
+            return self.run_windows_action("screenshot")
+        if q in {"show notes", "my notes", "read notes", "list notes"}:
+            return self.handle_quick_note("list")
+        if q in {"clear notes", "delete notes"}:
+            return self.handle_quick_note("clear")
+
+        m_note = re.match(r"^(?:note|take a note|remember to|save note)\s+(.+)$", q)
+        if m_note:
+            return self.handle_quick_note("add", prompt[prompt.lower().find(m_note.group(1)):])
+
+        m_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9 ._-]+)$", q)
+        if m_open:
+            return self.open_windows_app(m_open.group(1))
+
+        m_close = re.match(r"^(?:close|kill|quit|exit|terminate)\s+([a-zA-Z0-9 ._-]+)$", q)
+        if m_close and m_close.group(1) not in {"jarvis", "hud", "yourself"}:
+            return self.close_windows_app(m_close.group(1))
+
+        m_timer = re.search(r"timer\s+(?:for\s+)?(\d+)\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hour|hours)(?:\s+(?:for|named)\s+(.+))?$", q)
+        if m_timer:
+            val = int(m_timer.group(1))
+            unit = m_timer.group(2)
+            mult = 3600 if unit.startswith("h") else (60 if unit.startswith("m") else 1)
+            return self.start_timer(val * mult, m_timer.group(3) or "")
+
+        return None
+
+    def process_query(self, prompt: str, from_voice: bool = False):
+        self.root.after(0, lambda: self.show_hud(f'"{prompt}"', status="THINKING...", duration_ms=16000, wave_mode="THINKING"))
         q = prompt.lower().strip().rstrip("?.!")
 
-        # Weather fast path
+        # 1. Instant 0.01s Local Shortcuts (Open/Close apps, Volume, Timers, Stats, Notes)
+        instant = self._try_instant_shortcut(prompt)
+        if instant is not None:
+            self.finish_reply(instant, from_voice=from_voice, user_prompt=prompt)
+            return
+
+        # 2. Weather Fast Path
         m = re.search(r"\b(?:weather|wether|temperature|forecast)\s+(?:in|at|for)\s+([a-zA-Z\s,]+)$", q)
         if m:
             loc = m.group(1).strip()
             try:
-                req = urllib.request.Request(
-                    f"https://wttr.in/{urllib.parse.quote(loc)}?format=j1",
-                    headers={"User-Agent": "curl/8.0"},
-                )
+                req = urllib.request.Request(f"https://wttr.in/{urllib.parse.quote(loc)}?format=j1", headers={"User-Agent": "curl/8.0"})
                 with urllib.request.urlopen(req, timeout=3.5) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 cur = data["current_condition"][0]
                 temp_c = cur.get("temp_C", "")
                 desc = cur.get("weatherDesc", [{}])[0].get("value", "clear")
-                self.finish_reply(f"Sir, it is currently {temp_c} degrees Celsius and {desc.lower()} in {loc.title()}.")
+                self.finish_reply(f"Sir, it is currently {temp_c} degrees Celsius and {desc.lower()} in {loc.title()}.", from_voice=from_voice, user_prompt=prompt)
                 return
             except Exception:
                 pass
 
-        # Screen reading
-        if any(k in q for k in ("screen", "screenshot", "on my display", "what am i looking at")) and HAS_PIL:
+        # 3. Screen Vision
+        if any(k in q for k in ("screen", "on my display", "what am i looking at")) and HAS_PIL:
             try:
                 self.root.after(0, self.hud.withdraw)
                 time.sleep(0.2)
@@ -611,7 +1496,7 @@ class JarvisWindowsApp:
                 buf = io.BytesIO()
                 img.save(buf, format="PNG")
                 b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
-                self.root.after(0, lambda: self.show_hud("Inspecting your screen, sir...", status="VISION SCAN..."))
+                self.root.after(0, lambda: self.show_hud("Inspecting your screen, sir...", status="VISION SCAN...", wave_mode="THINKING"))
                 ans, _ = self.stream_llm(
                     [
                         {"role": "system", "content": SYSTEM_PROMPT},
@@ -624,30 +1509,39 @@ class JarvisWindowsApp:
                         },
                     ]
                 )
-                self.finish_reply(ans)
+                self.finish_reply(ans, from_voice=from_voice, user_prompt=prompt)
                 return
             except Exception as e:
-                self.finish_reply(f"Could not capture screen, sir: {e}")
+                self.finish_reply(f"Could not capture screen, sir: {e}", from_voice=from_voice)
                 return
 
+        # 4. Full Multi-Turn Conversational LLM + Tool Calling!
         try:
             needs_tools = any(
                 k in q
                 for k in (
-                    "battery", "clipboard", "email", "gmail", "send ", "voice",
-                    "play", "pause", "next", "previous", "track", "search", "web",
-                    "google", "news", "price", "latest", "open ", "browser",
+                    "open ", "launch ", "start ", "close ", "kill ", "quit ",
+                    "timer", "remind", "note", "battery", "cpu", "ram", "stats",
+                    "volume", "mute", "lock", "minimize", "screenshot", "clipboard",
+                    "email", "gmail", "send ", "voice", "play", "pause", "next",
+                    "previous", "track", "search", "web", "google", "news", "price", "latest", "browser",
                 )
             )
-            ans, tool_calls = self.stream_llm(
-                [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
-                tools_list=tools if needs_tools else None,
-            )
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-12:] + [{"role": "user", "content": prompt}]
+            ans, tool_calls = self.stream_llm(messages, tools_list=tools if needs_tools else None)
             if tool_calls:
                 for call in tool_calls:
                     fn = call["name"]
                     args = json.loads(call["arguments"] or "{}")
-                    if fn == "web_search":
+                    if fn == "open_app":
+                        self.finish_reply(self.open_windows_app(args["target"]), from_voice=from_voice, user_prompt=prompt)
+                    elif fn == "close_app":
+                        self.finish_reply(self.close_windows_app(args["target"]), from_voice=from_voice, user_prompt=prompt)
+                    elif fn == "set_timer":
+                        self.finish_reply(self.start_timer(args["seconds"], args.get("label", "")), from_voice=from_voice, user_prompt=prompt)
+                    elif fn == "quick_note":
+                        self.finish_reply(self.handle_quick_note(args["mode"], args.get("text", "")), from_voice=from_voice, user_prompt=prompt)
+                    elif fn == "web_search":
                         sq = args.get("query", prompt)
                         if args.get("open_in_browser"):
                             webbrowser.open(f"https://duckduckgo.com/?q={urllib.parse.quote_plus(sq)}")
@@ -659,16 +1553,16 @@ class JarvisWindowsApp:
                                 {"role": "user", "content": f"Question: {sq}\nResults:\n{ctx}\nSummarize in 1-2 spoken sentences."},
                             ]
                         )
-                        self.finish_reply(summary)
+                        self.finish_reply(summary, from_voice=from_voice, user_prompt=prompt)
                     elif fn == "system_action":
-                        self.finish_reply(self.run_windows_action(args["action"]))
+                        self.finish_reply(self.run_windows_action(args["action"]), from_voice=from_voice, user_prompt=prompt)
                     elif fn == "change_voice":
                         global JARVIS_VOICE
                         pk = args["voice_preset"].lower()
                         if pk in VOICE_PRESETS:
                             JARVIS_VOICE, label = VOICE_PRESETS[pk]
                             set_key(str(ENV_FILE), "JARVIS_VOICE", JARVIS_VOICE)
-                            self.finish_reply(f"Voice calibration complete, sir. Now using {label}.", force_speak=True)
+                            self.finish_reply(f"Voice calibration complete, sir. Now using {label}.", force_speak=True, from_voice=from_voice)
                     elif fn == "send_email":
                         msg = EmailMessage()
                         msg["From"] = GMAIL_USER
@@ -678,11 +1572,11 @@ class JarvisWindowsApp:
                         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
                             smtp.login(GMAIL_USER, GMAIL_APP_PASS)
                             smtp.send_message(msg)
-                        self.finish_reply(f"Email sent to {args['to_address']}, sir.")
+                        self.finish_reply(f"Email sent to {args['to_address']}, sir.", from_voice=from_voice, user_prompt=prompt)
             else:
-                self.finish_reply(ans)
+                self.finish_reply(ans, from_voice=from_voice, user_prompt=prompt)
         except Exception as e:
-            self.finish_reply(f"Sir, the AI server timed out: {e}")
+            self.finish_reply(f"Sir, the AI server timed out: {e}", from_voice=False)
 
     def run(self):
         self.root.mainloop()
