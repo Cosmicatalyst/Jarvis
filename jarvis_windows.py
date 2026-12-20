@@ -186,19 +186,51 @@ ollama_client = None
 backup_client = OpenAI(base_url="https://text.pollinations.ai/openai", api_key="free", timeout=7.5, max_retries=0)
 
 
+def _normalize_api_keys():
+    """Auto-fixes accidentally swapped keys (AIza... -> Gemini, gsk_... -> Groq) & strips stray whitespace/quotes."""
+    global API_KEY, GEMINI_API_KEY, GROQ_API_KEY
+    raw_keys = [
+        k.strip().strip('"').strip("'")
+        for k in (API_KEY, GEMINI_API_KEY, GROQ_API_KEY)
+        if k and k.strip() and k.strip() != "put_your_tnsa_api_key_here"
+    ]
+    gem, grq, tnsa = GEMINI_API_KEY.strip(), GROQ_API_KEY.strip(), API_KEY.strip()
+    if tnsa == "put_your_tnsa_api_key_here":
+        tnsa = ""
+    for k in raw_keys:
+        if k.startswith("AIza") and not gem.startswith("AIza"):
+            gem = k
+            if tnsa == k:
+                tnsa = ""
+            if grq == k:
+                grq = ""
+        elif k.startswith("gsk_") and not grq.startswith("gsk_"):
+            grq = k
+            if tnsa == k:
+                tnsa = ""
+            if gem == k:
+                gem = ""
+    GEMINI_API_KEY, GROQ_API_KEY, API_KEY = gem, grq, tnsa
+
+
 def rebuild_api_clients():
     global tnsa_client, gemini_client, groq_client, ollama_client
+    _normalize_api_keys()
     ollama_client = (
         OpenAI(base_url=OLLAMA_URL, api_key="ollama", timeout=5.0, max_retries=0)
         if OLLAMA_MODEL
         else None
     )
-    tnsa_client = OpenAI(
-        base_url="https://api.tnsaai.com/v1",
-        api_key=API_KEY or "none",
-        default_headers={"x-api-key": API_KEY or "none"},
-        timeout=14.0,
-        max_retries=1,
+    tnsa_client = (
+        OpenAI(
+            base_url="https://api.tnsaai.com/v1",
+            api_key=API_KEY,
+            default_headers={"x-api-key": API_KEY},
+            timeout=14.0,
+            max_retries=1,
+        )
+        if API_KEY
+        else None
     )
     gemini_client = (
         OpenAI(
@@ -220,6 +252,46 @@ def rebuild_api_clients():
         if GROQ_API_KEY
         else None
     )
+
+
+def _call_gemini_native(messages: list[dict]) -> str | None:
+    """Direct native Google Gemini REST fallback (works even if Google's /openai/ wrapper rejects a model/param)."""
+    if not GEMINI_API_KEY:
+        return None
+    sys_parts = []
+    contents = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            text_chunks = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            content = " ".join(text_chunks)
+        text = str(content or "").strip()
+        if not text:
+            continue
+        if role == "system":
+            sys_parts.append(text)
+        else:
+            contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
+    if not contents:
+        return None
+    body: dict = {"contents": contents}
+    if sys_parts:
+        body["system_instruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+    payload = json.dumps(body).encode("utf-8")
+    for gmodel in ("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gmodel}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=14.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            txt = " ".join(p.get("text", "") for p in parts).strip()
+            if txt:
+                return clean_jarvis_text(txt)
+        except Exception:
+            continue
+    return None
 
 
 rebuild_api_clients()
@@ -1446,10 +1518,12 @@ class JarvisWindowsApp:
                     return clean_jarvis_text(acc), tcs
             except Exception as e:
                 err_s = str(e).lower()
-                if "429" in err_s or "quota" in err_s or "rate" in err_s:
-                    saw_quota = True
-                elif "401" in err_s or "403" in err_s or "api key" in err_s or "invalid" in err_s:
-                    saw_auth = True
+                is_backup = (client_obj is backup_client)
+                if not is_backup:
+                    if "429" in err_s or "quota" in err_s or "rate" in err_s or "resource_exhausted" in err_s:
+                        saw_quota = True
+                    elif "401" in err_s or "403" in err_s or "api_key_invalid" in err_s or "invalid_api_key" in err_s or "api key not valid" in err_s:
+                        saw_auth = True
                 last_err = e
                 # Non-streaming single fallback in case a Windows antivirus/proxy blocks SSE streaming
                 try:
@@ -1464,11 +1538,18 @@ class JarvisWindowsApp:
                 except Exception:
                     pass
                 continue
+        # Direct native Gemini REST fallback before giving up
+        if GEMINI_API_KEY:
+            native_txt = _call_gemini_native(messages)
+            if native_txt:
+                return native_txt, []
+        if not (GROQ_API_KEY or GEMINI_API_KEY or API_KEY or OLLAMA_MODEL):
+            raise RuntimeError("No API key set yet! Click ⚙ on the HUD and paste a free Groq or Gemini key.")
         if saw_quota:
-            raise RuntimeError("Daily API quota reached! Click ⚙ on the HUD to add a free Groq key (14,400/day).")
+            raise RuntimeError("Free daily API quota reached! Click ⚙ on the HUD to add a free Groq key (14,400/day).")
         if saw_auth:
-            raise RuntimeError("API key rejected! Click ⚙ on the HUD to check your Gemini or Groq API key.")
-        raise RuntimeError(last_err or "All AI providers timed out. Check your internet connection or click ⚙ to test your key.")
+            raise RuntimeError("Your Gemini/Groq API key was rejected (HTTP 401/403). Click ⚙ on the HUD to paste a fresh key!")
+        raise RuntimeError(f"AI error: {str(last_err)[:140]}")
 
     # =========================================================================
     # ACTUALLY USEFUL WINDOWS 10/11 PC CONTROLS (OPEN/CLOSE APPS, TIMERS, ETC.)
