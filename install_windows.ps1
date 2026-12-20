@@ -18,44 +18,58 @@ $BackupDir  = Join-Path $env:TEMP "jarvis_backup_$(Get-Random)"
 $ZipPath    = Join-Path $env:TEMP "jarvis_latest.zip"
 $ExtractDir = Join-Path $env:TEMP "jarvis_extract_$(Get-Random)"
 
-function Find-Python {
+function Find-StablePython {
+    # Prefer stable Python 3.12 / 3.11 / 3.13 / 3.10 where prebuilt wheels (pygame, numpy, Pillow) work cleanly.
+    # Avoids bleeding-edge 3.14/3.15 alpha/preview installs that break venv pip or lack wheels!
     $candidates = @(
-        "python",
         "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
         "$env:ProgramFiles\Python312\python.exe",
-        "$env:ProgramFiles\Python311\python.exe"
+        "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
+        "$env:ProgramFiles\Python311\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
+        "$env:ProgramFiles\Python313\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe",
+        "python"
     )
     foreach ($cmd in $candidates) {
+        if ($cmd -ne "python" -and -not (Test-Path $cmd)) { continue }
         try {
             $ver = & $cmd --version 2>$null
-            if ($LASTEXITCODE -eq 0 -and $ver -match "Python 3\.(1[0-9]|[2-9][0-9])") {
-                return $cmd
+            if ($LASTEXITCODE -eq 0 -and $ver -match "Python 3\.1[0-3]\.") {
+                # Verify venv + ensurepip + tkinter all work on this Python
+                & $cmd -c "import venv, ensurepip, tkinter" 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    return $cmd
+                }
             }
         } catch {}
     }
     return $null
 }
 
-# 1. Ensure Python 3.10+ is installed (auto-installs Python 3.12 silently if missing!)
-Write-Host "[1/5] Checking Python..." -ForegroundColor Cyan
-$PythonExe = Find-Python
+# 1. Ensure stable Python 3.10-3.13 is available (auto-installs Python 3.12.8 side-by-side if missing or if only 3.14/3.15 exists!)
+Write-Host "[1/5] Checking for compatible Python (3.10 - 3.13)..." -ForegroundColor Cyan
+$PythonExe = Find-StablePython
 if (-not $PythonExe) {
-    Write-Host "      Python 3.10+ not found. Downloading official Python 3.12 installer..." -ForegroundColor Yellow
+    Write-Host "      No compatible Python 3.10-3.13 found (3.14/3.15 breaks pygame/pip wheels)." -ForegroundColor Yellow
+    Write-Host "      Downloading official Python 3.12.8 installer (safe side-by-side install)..." -ForegroundColor Yellow
     $PySetup = Join-Path $env:TEMP "python-3.12.8-amd64.exe"
-    Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $PySetup -UseBasicParsing
-    Write-Host "      Installing Python 3.12 silently (takes ~30 seconds)..." -ForegroundColor Yellow
-    Start-Process -FilePath $PySetup -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_tcltk=1" -Wait
+    Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe" -OutFile $PySetup -UseBasicParsing -TimeoutSec 120
+    Write-Host "      Installing Python 3.12.8 silently (takes ~30 seconds)..." -ForegroundColor Yellow
+    Start-Process -FilePath $PySetup -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_pip=1 Include_tcltk=1" -Wait
     Remove-Item $PySetup -Force -ErrorAction SilentlyContinue
-    $PythonExe = Find-Python
+    $PythonExe = Find-StablePython
     if (-not $PythonExe) {
-        Write-Host "[ERROR] Python installed, please close & re-run this installer once!" -ForegroundColor Red
+        $fallbackPy = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+        if (Test-Path $fallbackPy) { $PythonExe = $fallbackPy }
+    }
+    if (-not $PythonExe) {
+        Write-Host "[ERROR] Could not locate Python 3.12 after install. Please reboot or install Python 3.12 from python.org." -ForegroundColor Red
         Read-Host "Press Enter to exit"
         exit 1
     }
 }
-Write-Host "      Found: $(& $PythonExe --version)" -ForegroundColor Green
+Write-Host "      Using: $(& $PythonExe --version) ($PythonExe)" -ForegroundColor Green
 
 # 2. Backup existing user config/memories if reinstalling
 $PreserveFiles = @(".env", "jarvis_prefs.json", "jarvis_history.json", "jarvis_memory.json", "jarvis_notes.txt")
@@ -108,16 +122,40 @@ if (Test-Path $BackupDir) {
     Remove-Item $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Create isolated venv & install dependencies with generous timeout & retries
+# 4. Create clean isolated venv (rebuilds automatically if old venv is broken or missing pip!)
 Write-Host "[4/5] Installing J.A.R.V.I.S. packages (timeout-proof mode)..." -ForegroundColor Cyan
 $VenvDir = Join-Path $InstallDir "venv"
-if (-not (Test-Path (Join-Path $VenvDir "Scripts\python.exe"))) {
+$VenvPy  = Join-Path $VenvDir "Scripts\python.exe"
+
+$NeedFreshVenv = $false
+if (-not (Test-Path $VenvPy)) {
+    $NeedFreshVenv = $true
+} else {
+    $venvVer = & $VenvPy --version 2>$null
+    if ($LASTEXITCODE -ne 0 -or $venvVer -notmatch "Python 3\.1[0-3]\.") {
+        $NeedFreshVenv = $true
+    } else {
+        & $VenvPy -m pip --version 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { $NeedFreshVenv = $true }
+    }
+}
+
+if ($NeedFreshVenv) {
+    if (Test-Path $VenvDir) {
+        Write-Host "      Cleaning old/incompatible virtual environment..." -ForegroundColor Yellow
+        Remove-Item $VenvDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     & $PythonExe -m venv $VenvDir
 }
-$VenvPip = Join-Path $VenvDir "Scripts\pip.exe"
-$VenvPy  = Join-Path $VenvDir "Scripts\python.exe"
-& $VenvPip install --upgrade pip --default-timeout=120 --retries 5 --quiet
-& $VenvPip install -r (Join-Path $InstallDir "requirements-windows.txt") --default-timeout=120 --retries 5
+
+# Guarantee pip exists inside venv before installing
+& $VenvPy -m pip --version 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    & $VenvPy -m ensurepip --upgrade
+}
+
+& $VenvPy -m pip install --upgrade pip --default-timeout=120 --retries 5 --quiet
+& $VenvPy -m pip install -r (Join-Path $InstallDir "requirements-windows.txt") --prefer-binary --default-timeout=120 --retries 5
 
 # Create a handy 1-click Update-JARVIS.bat inside the install folder
 @"
