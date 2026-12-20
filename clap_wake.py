@@ -179,10 +179,24 @@ def trigger_clap_wake(clap_mode: str) -> None:
         )
 
 
-def trigger_phrase_wake() -> None:
+WAKE_EASTER_EGGS = (
+    "house party protocol",
+    "clean slate protocol",
+    "i am iron man",
+    "suit up",
+    "go dark",
+    "barn door protocol",
+    "jarvis you up",
+    "drop the beat",
+    "run diagnostics",
+)
+
+
+def trigger_phrase_wake(egg_cmd: str = "") -> None:
     play_chime()
+    arg = f"--wake-egg:{egg_cmd}" if egg_cmd else "--wake-triggered"
     subprocess.Popen(
-        [sys.executable, str(JARVIS_PY), "--wake-triggered"],
+        [sys.executable, str(JARVIS_PY), arg],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -226,7 +240,12 @@ def _check_utterance_async(pcm_bytes: bytes, target_phrase: str, groq_key: str, 
             except Exception:
                 pass
             if phrase_matches(transcript, target_phrase):
-                on_match()
+                on_match("")
+                return
+            for egg in WAKE_EASTER_EGGS:
+                if phrase_matches(transcript, egg):
+                    on_match(egg)
+                    return
     except Exception:
         pass
 
@@ -407,9 +426,9 @@ def run_daemon() -> None:
 
                                 def _worker(data_pcm=pcm_copy, tp=target_p, gk=gq_key):
                                     try:
-                                        def _hit():
+                                        def _hit(egg=""):
                                             cooldown_state["until"] = time.monotonic() + 7.5
-                                            trigger_phrase_wake()
+                                            trigger_phrase_wake(egg)
                                         _check_utterance_async(data_pcm, tp, gk, _hit)
                                     finally:
                                         cooldown_state["busy_stt"] = False

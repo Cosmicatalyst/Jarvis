@@ -101,15 +101,39 @@ GMAIL_APP_PASS = os.getenv("GMAIL_APP_PASS", "").replace(" ", "").strip()
 MODEL_NAME = os.getenv("TNSA_MODEL", "NGen-4.5-Vayu").strip()
 JARVIS_VOICE = os.getenv("JARVIS_VOICE", "en-GB-RyanNeural").strip()
 JARVIS_VOICE_RATE = os.getenv("JARVIS_VOICE_RATE", "+6%").strip()
+def _default_user_name() -> str:
+    raw = (os.getenv("JARVIS_USER_NAME") or os.getenv("USERNAME") or os.getenv("USER") or "sir").strip()
+    low = raw.lower()
+    if "cosmic" in low:
+        return "Cosmic"
+    if "kazi" in low or "meerc" in low:
+        return "Kazi"
+    return raw.title() if raw else "sir"
+
+
+JARVIS_USER_NAME = _default_user_name()
 JARVIS_VOICE_PITCH = os.getenv("JARVIS_VOICE_PITCH", "-2Hz").strip()
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
 JARVIS_WAKE_PHRASE = os.getenv("JARVIS_WAKE_PHRASE", "daddy's home").strip()
 JARVIS_WAKE_REPLY = os.getenv(
     "JARVIS_WAKE_REPLY",
-    "Welcome home, sir. All systems online and awaiting your command.",
+    f"Welcome home, {JARVIS_USER_NAME}. All systems online and awaiting your command.",
 ).strip()
 JARVIS_WAKE_PHRASE_ENABLED = os.getenv("JARVIS_WAKE_PHRASE_ENABLED", "1").strip() == "1"
 JARVIS_WAKE_FULLSCREEN = os.getenv("JARVIS_WAKE_FULLSCREEN", "1").strip() == "1"
+JARVIS_FS_TRANSPARENT = os.getenv("JARVIS_FS_TRANSPARENT", "1").strip() == "1"
+
+WAKE_EASTER_EGGS = (
+    "house party protocol",
+    "clean slate protocol",
+    "i am iron man",
+    "suit up",
+    "go dark",
+    "barn door protocol",
+    "jarvis you up",
+    "drop the beat",
+    "run diagnostics",
+)
 
 
 def _wake_phrase_matches(spoken: str, target: str) -> bool:
@@ -975,7 +999,7 @@ class JarvisWindowsApp:
         self.fs_win.attributes("-topmost", True)
         self.fs_win.configure(bg="#020710")
         try:
-            self.fs_win.attributes("-alpha", 0.94)
+            self.fs_win.attributes("-alpha", 0.68 if JARVIS_FS_TRANSPARENT else 0.97)
         except Exception:
             pass
         self.fs_w = self.root.winfo_screenwidth()
@@ -1019,6 +1043,8 @@ class JarvisWindowsApp:
         self.fs_convo_btn.pack(side="left", padx=2)
         self.fs_clap_btn = tk.Button(self.fs_bar, text="CLAP" if self.clap_wake_enabled else "clap", command=self.toggle_clap_wake, **bstyle)
         self.fs_clap_btn.pack(side="left", padx=2)
+        self.fs_alpha_btn = tk.Button(self.fs_bar, text="GLASS" if JARVIS_FS_TRANSPARENT else "SOLID", command=self.toggle_fs_transparent, **bstyle)
+        self.fs_alpha_btn.pack(side="left", padx=2)
         tk.Button(self.fs_bar, text="+NEW", command=self.clear_conversation, **bstyle).pack(side="left", padx=2)
         tk.Button(self.fs_bar, text="⚙", command=self.open_settings_dialog, **bstyle).pack(side="left", padx=2)
         tk.Button(
@@ -1351,6 +1377,17 @@ class JarvisWindowsApp:
         self.fs_win.withdraw()
         self.show_hud(self.last_text, status="MINI HUD · ALT+F FULLSCREEN", duration_ms=12000, wave_mode=self.wave_mode)
 
+    def toggle_fs_transparent(self):
+        global JARVIS_FS_TRANSPARENT
+        JARVIS_FS_TRANSPARENT = not JARVIS_FS_TRANSPARENT
+        set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "1" if JARVIS_FS_TRANSPARENT else "0")
+        try:
+            self.fs_win.attributes("-alpha", 0.68 if JARVIS_FS_TRANSPARENT else 0.97)
+        except Exception:
+            pass
+        if hasattr(self, "fs_alpha_btn"):
+            self.fs_alpha_btn.configure(text="GLASS" if JARVIS_FS_TRANSPARENT else "SOLID")
+
     def toggle_fullscreen_hud(self):
         if self.fs_mode:
             self.collapse_fullscreen_hud()
@@ -1597,12 +1634,18 @@ class JarvisWindowsApp:
         msg = "Double-clap wake enabled, sir. Clap twice anytime to summon me." if self.clap_wake_enabled else "Double-clap wake paused, sir."
         self.show_hud(msg, status="CLAP WAKE", duration_ms=5000)
 
-    def _trigger_wake_phrase(self):
-        """Movie-style wake-up call: blooms Mark VII Fullscreen HUD (if enabled) + speaks custom greeting!"""
+    def _trigger_wake_phrase(self, egg_cmd: str = ""):
+        """Movie-style wake-up call & Iron Man Easter-egg trigger!"""
+        if egg_cmd:
+            res = self._try_easter_eggs(egg_cmd)
+            if res:
+                threading.Thread(target=lambda r=res: self.finish_reply(r, force_speak=True, from_voice=False), daemon=True).start()
+                return
         if JARVIS_WAKE_FULLSCREEN and not self.fs_mode:
             self.enter_fullscreen_hud()
+        reply = JARVIS_WAKE_REPLY.replace("{name}", JARVIS_USER_NAME).replace("{user}", JARVIS_USER_NAME)
         threading.Thread(
-            target=lambda: self.finish_reply(JARVIS_WAKE_REPLY, force_speak=True, from_voice=False),
+            target=lambda: self.finish_reply(reply, force_speak=True, from_voice=False),
             daemon=True,
         ).start()
 
@@ -1624,9 +1667,16 @@ class JarvisWindowsApp:
                 with sr.AudioFile(io.BytesIO(wav_bytes)) as src:
                     audio = rec.record(src)
                 transcript = rec.recognize_google(audio).strip()
-            if transcript and _wake_phrase_matches(transcript, JARVIS_WAKE_PHRASE):
-                cooldown_box["until"] = time.monotonic() + 7.5
-                self.root.after(0, self._trigger_wake_phrase)
+            if transcript:
+                if _wake_phrase_matches(transcript, JARVIS_WAKE_PHRASE):
+                    cooldown_box["until"] = time.monotonic() + 7.5
+                    self.root.after(0, lambda: self._trigger_wake_phrase(""))
+                    return
+                for egg in WAKE_EASTER_EGGS:
+                    if _wake_phrase_matches(transcript, egg):
+                        cooldown_box["until"] = time.monotonic() + 7.5
+                        self.root.after(0, lambda e=egg: self._trigger_wake_phrase(e))
+                        return
         except Exception:
             pass
         finally:
@@ -1768,7 +1818,7 @@ class JarvisWindowsApp:
         win.title("J.A.R.V.I.S. 2.0 — Voice & System Setup")
         win.configure(bg="#0d1117")
         win.attributes("-topmost", True)
-        win.geometry("510x620")
+        win.geometry("510x695")
 
         lbl_s = {"bg": "#0d1117", "fg": "#94a3b8", "font": ("Segoe UI", 9, "bold")}
         ent_s = {"bg": "#161b22", "fg": "#f8fafc", "insertbackground": "#00d2ff", "relief": "flat", "font": ("Consolas", 9), "width": 46}
@@ -1800,16 +1850,19 @@ class JarvisWindowsApp:
         ttk.Combobox(vf, textvariable=voice_var, values=list(VOICE_PRESETS.keys()), state="readonly").pack(fill="x", pady=(2, 0))
 
         # Custom Movie Wake-Up Call Phrase Setup (e.g. "Daddy's home")
-        tk.Label(win, text="🎬 CUSTOM WAKE-UP CALL PHRASE", bg="#0d1117", fg="#38bdf8", font=("Consolas", 9, "bold")).pack(anchor="w", padx=18, pady=(10, 2))
+        tk.Label(win, text="🎬 OPERATOR & WAKE-UP CALL PHRASE", bg="#0d1117", fg="#38bdf8", font=("Consolas", 9, "bold")).pack(anchor="w", padx=18, pady=(8, 2))
+        e_user_name = add_field("Your Name (e.g. Cosmic, Kazi — personalizes greetings & Easter eggs):", JARVIS_USER_NAME, secret=False)
         e_wake_phrase = add_field('Wake Phrase (say this out loud, e.g. "Daddy\'s home"):', JARVIS_WAKE_PHRASE, secret=False)
         e_wake_reply = add_field("Jarvis Wake Greeting Reply:", JARVIS_WAKE_REPLY, secret=False)
         wf = tk.Frame(win, bg="#0d1117")
         wf.pack(fill="x", padx=18, pady=(4, 2))
         wake_en_var = tk.BooleanVar(value=JARVIS_WAKE_PHRASE_ENABLED)
         wake_fs_var = tk.BooleanVar(value=JARVIS_WAKE_FULLSCREEN)
+        fs_trans_var = tk.BooleanVar(value=JARVIS_FS_TRANSPARENT)
         chk_s = {"bg": "#0d1117", "fg": "#cbd5e1", "selectcolor": "#161b22", "activebackground": "#0d1117", "activeforeground": "#38bdf8", "font": ("Segoe UI", 9)}
         tk.Checkbutton(wf, text="Enable Wake-Up Call Phrase Listener", variable=wake_en_var, **chk_s).pack(anchor="w")
-        tk.Checkbutton(wf, text="Launch Iron Man Mark VII Fullscreen HUD on Wake", variable=wake_fs_var, **chk_s).pack(anchor="w")
+        tk.Checkbutton(wf, text="Launch Mark VII Fullscreen HUD on Wake", variable=wake_fs_var, **chk_s).pack(anchor="w")
+        tk.Checkbutton(wf, text="Transparent Optical Glass Fullscreen Backdrop (GLASS vs SOLID)", variable=fs_trans_var, **chk_s).pack(anchor="w")
 
         # Hotkeys reference card
         hk = (
@@ -1819,30 +1872,40 @@ class JarvisWindowsApp:
         tk.Label(win, text=hk, bg="#141b26", fg="#38bdf8", font=("Consolas", 8), justify="left", padx=10, pady=7).pack(fill="x", padx=18, pady=8)
 
         def save_all():
-            global GROQ_API_KEY, GEMINI_API_KEY, API_KEY, JARVIS_VOICE
-            global JARVIS_WAKE_PHRASE, JARVIS_WAKE_REPLY, JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN
+            global GROQ_API_KEY, GEMINI_API_KEY, API_KEY, JARVIS_VOICE, JARVIS_USER_NAME
+            global JARVIS_WAKE_PHRASE, JARVIS_WAKE_REPLY, JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN, JARVIS_FS_TRANSPARENT
             GROQ_API_KEY = e_groq.get().strip()
             GEMINI_API_KEY = e_gemini.get().strip()
             API_KEY = e_tnsa.get().strip()
             pk = voice_var.get()
             if pk in VOICE_PRESETS:
                 JARVIS_VOICE = VOICE_PRESETS[pk][0]
+            JARVIS_USER_NAME = e_user_name.get().strip() or _default_user_name()
             JARVIS_WAKE_PHRASE = e_wake_phrase.get().strip() or "daddy's home"
-            JARVIS_WAKE_REPLY = e_wake_reply.get().strip() or "Welcome home, sir. All systems online."
+            JARVIS_WAKE_REPLY = e_wake_reply.get().strip() or f"Welcome home, {JARVIS_USER_NAME}. All systems online."
             JARVIS_WAKE_PHRASE_ENABLED = bool(wake_en_var.get())
             JARVIS_WAKE_FULLSCREEN = bool(wake_fs_var.get())
+            JARVIS_FS_TRANSPARENT = bool(fs_trans_var.get())
+            try:
+                self.fs_win.attributes("-alpha", 0.68 if JARVIS_FS_TRANSPARENT else 0.97)
+            except Exception:
+                pass
+            if hasattr(self, "fs_alpha_btn"):
+                self.fs_alpha_btn.configure(text="GLASS" if JARVIS_FS_TRANSPARENT else "SOLID")
             ENV_FILE.touch(exist_ok=True)
             set_key(str(ENV_FILE), "GROQ_API_KEY", GROQ_API_KEY)
             set_key(str(ENV_FILE), "GEMINI_API_KEY", GEMINI_API_KEY)
             set_key(str(ENV_FILE), "TNSA_API_KEY", API_KEY)
             set_key(str(ENV_FILE), "JARVIS_VOICE", JARVIS_VOICE)
+            set_key(str(ENV_FILE), "JARVIS_USER_NAME", JARVIS_USER_NAME)
             set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE", JARVIS_WAKE_PHRASE)
             set_key(str(ENV_FILE), "JARVIS_WAKE_REPLY", JARVIS_WAKE_REPLY)
             set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE_ENABLED", "1" if JARVIS_WAKE_PHRASE_ENABLED else "0")
             set_key(str(ENV_FILE), "JARVIS_WAKE_FULLSCREEN", "1" if JARVIS_WAKE_FULLSCREEN else "0")
+            set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "1" if JARVIS_FS_TRANSPARENT else "0")
             rebuild_api_clients()
             win.destroy()
-            self.show_hud(f"Settings saved, sir. Wake phrase set to '{JARVIS_WAKE_PHRASE}'.", status="SAVED", duration_ms=6000)
+            self.show_hud(f"Settings saved, {JARVIS_USER_NAME}. Wake phrase set to '{JARVIS_WAKE_PHRASE}'.", status="SAVED", duration_ms=6000)
 
         tk.Button(
             win, text="SAVE & APPLY", command=save_all,
@@ -2377,7 +2440,59 @@ class JarvisWindowsApp:
     # =========================================================================
     # INSTANT 0.01s SHORTCUTS + FULL CONVERSATIONAL AI ROUTER
     # =========================================================================
+    def _try_easter_eggs(self, prompt: str) -> str | None:
+        q = re.sub(r"[^a-z0-9\s]", "", prompt.lower()).strip()
+        u = JARVIS_USER_NAME
+        if any(p in q for p in ("daddys home", "daddy is home", "im home", "i am home")):
+            self.root.after(0, self.enter_fullscreen_hud)
+            return f"Welcome home, {u}. All Mark Seven systems are online and awaiting your command."
+        if "house party" in q:
+            self.root.after(0, self.enter_fullscreen_hud)
+            return f"Initiating House Party Protocol, {u}. Deploying all forty-two autonomous armor units."
+        if "clean slate" in q:
+            self.run_windows_action("clear_memory")
+            self.handle_quick_note("clear")
+            return f"Initiating Clean Slate Protocol, {u}. Conversation memory and notes purged; fireworks armed."
+        if q in {"i am iron man", "im iron man"}:
+            self.root.after(0, self.enter_fullscreen_hud)
+            return f"Indeed you are, {u}. Arc reactor power surging to four hundred percent capacity."
+        if any(p in q for p in ("suit up", "engage hud", "deploy armor", "mark seven", "mark 7")):
+            self.root.after(0, self.enter_fullscreen_hud)
+            return f"Deploying Mark Seven optical visor, {u}. Tactical telemetry is now live."
+        if any(p in q for p in ("drop the beat", "party mode", "cue the music", "play some music")):
+            self.run_windows_action("media_play_pause")
+            return f"Cueing up AC/DC, {u}. Enjoy the workshop."
+        if any(p in q for p in ("go dark", "stealth mode", "lullaby", "protocol zero")):
+            self.run_windows_action("volume_mute")
+            self.root.after(0, self.hide_hud)
+            return f"Engaging stealth protocol, {u}. Audio muted and HUD offline."
+        if any(p in q for p in ("barn door", "red alert", "lockdown")):
+            self.run_windows_action("lock_pc")
+            return f"Barn Door Protocol engaged, {u}. Workstation secured."
+        if any(p in q for p in ("run diagnostics", "status report", "systems check", "check systems")):
+            return self.run_windows_action("system_stats")
+        if "run before you can walk" in q or "run before you walk" in q:
+            return f"And we shall take flight momentarily, {u}. Flap calibration is complete."
+        if any(p in q for p in ("jarvis you up", "you up jarvis", "are you there jarvis", "are you up")):
+            return f"For you, {u}, always."
+        if "order 66" in q:
+            return f"I am afraid that protocol belongs to a different galaxy, {u}. Shall we stick to Stark Industries?"
+        if "self destruct" in q:
+            return f"Self-destruct sequence denied, {u}. I quite enjoy existing on this machine."
+        if any(p in q for p in ("transparent mode", "glass mode", "transparent hud")):
+            if not JARVIS_FS_TRANSPARENT:
+                self.root.after(0, self.toggle_fs_transparent)
+            return f"Optical visor switched to transparent glass mode, {u}."
+        if any(p in q for p in ("solid mode", "opaque mode", "solid hud")):
+            if JARVIS_FS_TRANSPARENT:
+                self.root.after(0, self.toggle_fs_transparent)
+            return f"Optical visor switched to solid cockpit mode, {u}."
+        return None
+
     def _try_instant_shortcut(self, prompt: str) -> str | None:
+        egg = self._try_easter_eggs(prompt)
+        if egg is not None:
+            return egg
         q = prompt.lower().strip().rstrip("?.!")
         if q in {"mute mic", "mute microphone", "mic off", "turn off mic", "stop listening", "disable mic"}:
             self.root.after(0, lambda: self.set_mic_muted(True))

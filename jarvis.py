@@ -55,15 +55,27 @@ MODEL_NAME = os.getenv("TNSA_MODEL", "NGen-4.5-Vayu").strip()
 JARVIS_VOICE = os.getenv("JARVIS_VOICE", "en-GB-RyanNeural").strip()
 JARVIS_VOICE_RATE = os.getenv("JARVIS_VOICE_RATE", "+6%").strip()
 JARVIS_VOICE_PITCH = os.getenv("JARVIS_VOICE_PITCH", "-2Hz").strip()
+def _default_user_name() -> str:
+    raw = (os.getenv("JARVIS_USER_NAME") or os.getenv("USER") or os.getenv("USERNAME") or "sir").strip()
+    low = raw.lower()
+    if "cosmic" in low:
+        return "Cosmic"
+    if "kazi" in low or "meerc" in low:
+        return "Kazi"
+    return raw.title() if raw else "sir"
+
+
+JARVIS_USER_NAME = _default_user_name()
 JARVIS_HUD_FILTER = os.getenv("JARVIS_HUD_FILTER", "1").strip() == "1"
 JARVIS_VOICE_ENABLED = os.getenv("JARVIS_VOICE_ENABLED", "1").strip() == "1"
 JARVIS_WAKE_PHRASE = os.getenv("JARVIS_WAKE_PHRASE", "daddy's home").strip()
 JARVIS_WAKE_REPLY = os.getenv(
     "JARVIS_WAKE_REPLY",
-    "Welcome home, sir. All systems online and awaiting your command.",
+    f"Welcome home, {JARVIS_USER_NAME}. All systems online and awaiting your command.",
 ).strip()
 JARVIS_WAKE_PHRASE_ENABLED = os.getenv("JARVIS_WAKE_PHRASE_ENABLED", "1").strip() == "1"
 JARVIS_WAKE_FULLSCREEN = os.getenv("JARVIS_WAKE_FULLSCREEN", "1").strip() == "1"
+JARVIS_FS_TRANSPARENT = os.getenv("JARVIS_FS_TRANSPARENT", "1").strip() == "1"
 
 SUBTITLE_FILE = Path.home() / ".cache" / "43pr" / "jarvis-subtitle.json"
 HISTORY_FILE = Path.home() / ".cache" / "43pr" / "jarvis-history.json"
@@ -810,27 +822,36 @@ def set_custom_wake_phrase(phrase: str, reply: str | None = None) -> str:
     return f"Wake-up call calibrated, sir. Say '{JARVIS_WAKE_PHRASE}' anytime to summon me."
 
 
-def handle_wake_phrase_triggered() -> None:
-    """Runs when the user speaks their custom wake-up call (e.g. 'Daddy's home')."""
+def handle_wake_phrase_triggered(egg_cmd: str = "") -> None:
+    """Runs when the user speaks their custom wake-up call or a wake-level Iron Man Easter Egg."""
+    if egg_cmd:
+        egg_reply = try_easter_eggs(egg_cmd)
+        if egg_reply:
+            notify_and_speak(egg_reply, force_speak=True)
+            return
     if JARVIS_WAKE_FULLSCREEN:
         write_telemetry_snapshot()
         call_quickshell_ipc("jarvis", "openFullscreen")
-    notify_and_speak(JARVIS_WAKE_REPLY, force_speak=True)
+    reply = JARVIS_WAKE_REPLY.replace("{name}", JARVIS_USER_NAME).replace("{user}", JARVIS_USER_NAME)
+    notify_and_speak(reply, force_speak=True)
 
 
 def open_voice_menu() -> None:
-    global JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN
+    global JARVIS_WAKE_PHRASE_ENABLED, JARVIS_WAKE_FULLSCREEN, JARVIS_USER_NAME, JARVIS_WAKE_REPLY, JARVIS_FS_TRANSPARENT
     wake_state = "ON" if JARVIS_WAKE_PHRASE_ENABLED else "OFF"
     fs_state = "Mark VII Fullscreen" if JARVIS_WAKE_FULLSCREEN else "Glowing Orb"
+    visor_state = "Transparent Glass" if JARVIS_FS_TRANSPARENT else "Solid Cockpit"
     mode_label = (
         "🔇 Switch to Text-Only Mode (Mute Voice)"
         if JARVIS_VOICE_ENABLED
         else "🎙️ Switch to Voice + HUD Mode (Enable Voice)"
     )
     options = [
-        f'wake      ·  🎬 Wake Call Phrase: "{JARVIS_WAKE_PHRASE}" [{wake_state}] (Click to Toggle)',
+        f'user      ·  👤 Your Name: "{JARVIS_USER_NAME}" (Personalizes greetings & Easter eggs)',
+        f'wake      ·  🎬 Wake Call Phrase: "{JARVIS_WAKE_PHRASE}" [{wake_state}] (Toggle)',
         f'setwake   ·  ✏️ Change Custom Wake Phrase & Greeting (e.g. "Daddy\'s home")',
-        f"wakehud   ·  🦾 Wake Call Effect: {fs_state} (Click to Switch)",
+        f"wakehud   ·  🦾 Wake Effect: {fs_state} (Switch)",
+        f"visor     ·  🪟 Fullscreen Backdrop: {visor_state} (Toggle)",
         f"mode      ·  {mode_label}",
     ]
     for key, (voice_id, label) in VOICE_PRESETS.items():
@@ -845,7 +866,7 @@ def open_voice_menu() -> None:
             "-p",
             "🎙️ Jarvis Voice Setup",
             "-theme-str",
-            "window {width: 660px; height: 440px;}",
+            "window {width: 680px; height: 480px;}",
         ],
         input=menu_input,
         text=True,
@@ -855,13 +876,21 @@ def open_voice_menu() -> None:
     if not choice:
         return
     key = choice.replace("★", "").strip().split()[0].strip()
-    if key == "wake":
+    if key == "user":
+        new_name = _prompt_text_box("What should Jarvis call you? (e.g. Cosmic, Kazi)", initial=JARVIS_USER_NAME, placeholder="Cosmic")
+        if new_name:
+            JARVIS_USER_NAME = new_name.strip()
+            JARVIS_WAKE_REPLY = f"Welcome home, {JARVIS_USER_NAME}. All systems online and awaiting your command."
+            set_key(str(ENV_FILE), "JARVIS_USER_NAME", JARVIS_USER_NAME)
+            set_key(str(ENV_FILE), "JARVIS_WAKE_REPLY", JARVIS_WAKE_REPLY)
+            notify_and_speak(f"Identity updated. Good to see you, {JARVIS_USER_NAME}.", force_speak=True)
+    elif key == "wake":
         JARVIS_WAKE_PHRASE_ENABLED = not JARVIS_WAKE_PHRASE_ENABLED
         set_key(str(ENV_FILE), "JARVIS_WAKE_PHRASE_ENABLED", "1" if JARVIS_WAKE_PHRASE_ENABLED else "0")
         msg = (
-            f"Wake-up call enabled, sir. Say '{JARVIS_WAKE_PHRASE}' anytime."
+            f"Wake-up call enabled, {JARVIS_USER_NAME}. Say '{JARVIS_WAKE_PHRASE}' anytime."
             if JARVIS_WAKE_PHRASE_ENABLED
-            else "Custom wake-up call paused, sir."
+            else f"Custom wake-up call paused, {JARVIS_USER_NAME}."
         )
         notify_and_speak(msg, force_speak=True)
     elif key == "setwake":
@@ -874,7 +903,7 @@ def open_voice_menu() -> None:
             new_reply = _prompt_text_box(
                 "Jarvis Reply (leave as-is or customize)",
                 initial=JARVIS_WAKE_REPLY,
-                placeholder="Welcome home, sir.",
+                placeholder=f"Welcome home, {JARVIS_USER_NAME}.",
             )
             msg = set_custom_wake_phrase(new_phrase, new_reply)
             notify_and_speak(msg, force_speak=True)
@@ -882,9 +911,19 @@ def open_voice_menu() -> None:
         JARVIS_WAKE_FULLSCREEN = not JARVIS_WAKE_FULLSCREEN
         set_key(str(ENV_FILE), "JARVIS_WAKE_FULLSCREEN", "1" if JARVIS_WAKE_FULLSCREEN else "0")
         msg = (
-            "Wake-up call will now launch the Mark Seven fullscreen interface, sir."
+            f"Wake-up call will now launch the Mark Seven fullscreen interface, {JARVIS_USER_NAME}."
             if JARVIS_WAKE_FULLSCREEN
-            else "Wake-up call will now open the compact glowing orb, sir."
+            else f"Wake-up call will now open the compact glowing orb, {JARVIS_USER_NAME}."
+        )
+        notify_and_speak(msg, force_speak=True)
+    elif key == "visor":
+        JARVIS_FS_TRANSPARENT = not JARVIS_FS_TRANSPARENT
+        set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "1" if JARVIS_FS_TRANSPARENT else "0")
+        write_telemetry_snapshot()
+        msg = (
+            f"Mark Seven visor set to transparent optical glass, {JARVIS_USER_NAME}."
+            if JARVIS_FS_TRANSPARENT
+            else f"Mark Seven visor set to solid tactical cockpit mode, {JARVIS_USER_NAME}."
         )
         notify_and_speak(msg, force_speak=True)
     elif key == "mode":
@@ -1085,6 +1124,8 @@ def write_telemetry_snapshot() -> dict:
         "de": "KDE PLASMA" if is_kde_plasma() else "HYPRLAND",
         "micMuted": is_mic_muted(),
         "clapOn": clap_on,
+        "fsTransparent": JARVIS_FS_TRANSPARENT,
+        "userName": JARVIS_USER_NAME,
         "ts": int(time.time() * 1000),
     }
     try:
@@ -1491,8 +1532,75 @@ def record_and_transcribe_linux(dictate_mode: bool = False, seconds: int = 6) ->
         notify_and_speak(f"Voice error, sir: {e}")
 
 
+def try_easter_eggs(prompt: str) -> str | None:
+    """Iconic Iron Man & movie Easter-egg commands that actually trigger real desktop actions!"""
+    q = re.sub(r"[^a-z0-9\s]", "", prompt.lower()).strip()
+    u = JARVIS_USER_NAME
+
+    if any(p in q for p in ("daddys home", "daddy is home", "im home", "i am home")):
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "openFullscreen")
+        return f"Welcome home, {u}. All Mark Seven systems are online and awaiting your command."
+    if "house party" in q:
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "openFullscreen")
+        return f"Initiating House Party Protocol, {u}. Deploying all forty-two autonomous armor units."
+    if "clean slate" in q:
+        save_history([])
+        if NOTES_FILE.exists():
+            NOTES_FILE.unlink()
+        return f"Initiating Clean Slate Protocol, {u}. Conversation memory and notes purged; fireworks armed."
+    if q in {"i am iron man", "im iron man"}:
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "openFullscreen")
+        return f"Indeed you are, {u}. Arc reactor power surging to four hundred percent capacity."
+    if any(p in q for p in ("suit up", "engage hud", "deploy armor", "mark seven", "mark 7")):
+        write_telemetry_snapshot()
+        call_quickshell_ipc("jarvis", "openFullscreen")
+        return f"Deploying Mark Seven optical visor, {u}. Tactical telemetry is now live."
+    if any(p in q for p in ("drop the beat", "party mode", "cue the music", "play some music")):
+        subprocess.run(["playerctl", "play-pause"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Cueing up AC/DC, {u}. Enjoy the workshop."
+    if any(p in q for p in ("go dark", "stealth mode", "lullaby", "protocol zero")):
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        call_quickshell_ipc("jarvis", "hide")
+        return f"Engaging stealth protocol, {u}. Audio muted and HUD offline."
+    if any(p in q for p in ("barn door", "red alert", "lockdown")):
+        if is_kde_plasma() or not shutil.which("hyprlock"):
+            subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Barn Door Protocol engaged, {u}. Workstation secured."
+    if any(p in q for p in ("run diagnostics", "status report", "systems check", "check systems")):
+        t = write_telemetry_snapshot()
+        return f"All systems nominal, {u}. CPU load at {t['cpu']} percent, memory at {t['ramUsed']} of {t['ramTot']} gigabytes, power {t['bat']}."
+    if "run before you can walk" in q or "run before you walk" in q:
+        return f"And we shall take flight momentarily, {u}. Flap calibration is complete."
+    if any(p in q for p in ("jarvis you up", "you up jarvis", "are you there jarvis", "are you up")):
+        return f"For you, {u}, always."
+    if "order 66" in q:
+        return f"I am afraid that protocol belongs to a different galaxy, {u}. Shall we stick to Stark Industries?"
+    if "self destruct" in q:
+        return f"Self-destruct sequence denied, {u}. I quite enjoy existing on this machine."
+    if any(p in q for p in ("transparent mode", "glass mode", "transparent hud")):
+        global JARVIS_FS_TRANSPARENT
+        JARVIS_FS_TRANSPARENT = True
+        set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "1")
+        write_telemetry_snapshot()
+        return f"Optical visor switched to transparent glass mode, {u}."
+    if any(p in q for p in ("solid mode", "opaque mode", "solid hud")):
+        JARVIS_FS_TRANSPARENT = False
+        set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "0")
+        write_telemetry_snapshot()
+        return f"Optical visor switched to solid cockpit mode, {u}."
+    return None
+
+
 def try_instant_local_shortcut(prompt: str) -> str | None:
-    """0.01s zero-latency local matcher for common system commands, open/close apps, notes, timers & weather."""
+    """0.01s zero-latency local matcher for Easter eggs, system commands, open/close apps, notes, timers & weather."""
+    egg = try_easter_eggs(prompt)
+    if egg is not None:
+        return egg
     q = prompt.lower().strip().rstrip("?.!")
     if q in {"new chat", "clear chat", "clear memory", "reset chat", "forget conversation"}:
         save_history([])
@@ -1673,8 +1781,17 @@ def ask_jarvis(prompt: str) -> None:
     if low == "--telemetry":
         write_telemetry_snapshot()
         return
+    if low == "--toggle-fs-alpha":
+        global JARVIS_FS_TRANSPARENT
+        JARVIS_FS_TRANSPARENT = not JARVIS_FS_TRANSPARENT
+        set_key(str(ENV_FILE), "JARVIS_FS_TRANSPARENT", "1" if JARVIS_FS_TRANSPARENT else "0")
+        write_telemetry_snapshot()
+        return
     if low == "--wake-triggered":
         handle_wake_phrase_triggered()
+        return
+    if low.startswith("--wake-egg:"):
+        handle_wake_phrase_triggered(prompt.split(":", 1)[1].strip())
         return
     if low == "--read-screen-region":
         analyze_screen("Explain or solve what is shown in this selected screen region.", select_region=True)
